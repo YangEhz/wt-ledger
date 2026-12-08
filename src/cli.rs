@@ -1,5 +1,5 @@
 // INPUT: 命令行参数字符串。
-// OUTPUT: clap 解析后的 Cli 与 Command 枚举（覆盖全部 9 个子命令与全局参数）。
+// OUTPUT: clap 解析后的 Cli 与 Command 枚举（覆盖全部子命令、可选无参 TUI 入口与全局参数）。
 // POS: CLI 参数声明层，统一约束子命令与标志位。
 
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use crate::model::{DoneStatus, Status};
 #[command(
     name = "wtl",
     version,
-    about = "跨机器、人机双友好的 Git 分支与 Worktree 台账工具"
+    about = "跨机器、人机双友好的 Git 分支与 Worktree 台账工具（不带子命令直接进入交互式 TUI）"
 )]
 pub struct Cli {
     /// 台账目录路径（覆盖 WT_LEDGER_DIR 与 config.json）
@@ -24,12 +24,15 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
+    /// 子命令（省略时默认进入全屏交互式 TUI 看板）
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// 启动交互式全屏 TUI 看板（直接运行 wtl 默认进入）
+    Ui,
     /// 初始化台账目录、生成 branches.json / BRANCHES.md 并写入配置
     Init(InitArgs),
     /// 扫描工作区 git 仓与 worktree 并更新台账

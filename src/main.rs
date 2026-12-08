@@ -22,6 +22,7 @@ use wt_ledger::git::{git_pull, git_push, resolve_repo_branch, scan_root_worktree
 use wt_ledger::model::{load_ledger, now_iso, save_ledger, Ledger};
 use wt_ledger::render::render_markdown;
 use wt_ledger::sync::{apply_done, apply_set, apply_sync, resolve_allowed_repos, SetParams};
+use wt_ledger::tui::run_tui;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -40,16 +41,23 @@ fn run(cli: Cli) -> Result<()> {
     let ledger_dir = resolve_ledger_dir(cli.dir.as_deref(), &cfg, &cwd);
 
     match cli.command {
-        Command::Init(args) => cmd_init(&args, &ledger_dir, cli.config.as_deref(), &cfg),
-        Command::Sync(args) => cmd_sync(&args, &ledger_dir, &cfg, &cwd),
-        Command::Set(args) => cmd_set(&args, &ledger_dir, &cfg, &cwd),
-        Command::Done(args) => cmd_done(&args, &ledger_dir, &cwd),
-        Command::List(args) => cmd_list(&args, &ledger_dir),
-        Command::Audit(args) => cmd_audit(&args, &ledger_dir),
-        Command::Render => cmd_render(&ledger_dir),
-        Command::Pull => cmd_pull(&ledger_dir),
-        Command::Push => cmd_push(&ledger_dir),
+        None | Some(Command::Ui) => cmd_ui(&ledger_dir, &cfg, &cwd),
+        Some(Command::Init(args)) => cmd_init(&args, &ledger_dir, cli.config.as_deref(), &cfg),
+        Some(Command::Sync(args)) => cmd_sync(&args, &ledger_dir, &cfg, &cwd),
+        Some(Command::Set(args)) => cmd_set(&args, &ledger_dir, &cfg, &cwd),
+        Some(Command::Done(args)) => cmd_done(&args, &ledger_dir, &cwd),
+        Some(Command::List(args)) => cmd_list(&args, &ledger_dir),
+        Some(Command::Audit(args)) => cmd_audit(&args, &ledger_dir),
+        Some(Command::Render) => cmd_render(&ledger_dir),
+        Some(Command::Pull) => cmd_pull(&ledger_dir),
+        Some(Command::Push) => cmd_push(&ledger_dir),
     }
+}
+
+fn cmd_ui(ledger_dir: &Path, cfg: &AppConfig, cwd: &Path) -> Result<()> {
+    let root = resolve_workspace_root(None, cfg, ledger_dir, cwd);
+    let machine = resolve_machine(None, cfg);
+    run_tui(ledger_dir, &root, &machine)
 }
 
 fn cmd_init(

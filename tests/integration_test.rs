@@ -9,6 +9,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 use tempfile::TempDir;
+use wt_ledger::git::remove_local_worktree;
 use wt_ledger::model::{load_ledger, Ledger, Status};
 
 fn bin_path() -> &'static str {
@@ -813,4 +814,77 @@ fn test_error_scenarios() {
         &non_git,
     );
     assert!(!out4.status.success());
+}
+
+#[test]
+fn test_remove_local_worktree_removes_linked_and_rejects_main() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let main_repo = root.join("demo");
+    init_git_repo(&main_repo, "main");
+
+    // Create a clean linked worktree and a dirty linked worktree.
+    let wt_clean = root.join("demo-wt-clean");
+    git_ok(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/clean",
+            wt_clean.to_str().unwrap(),
+        ],
+    );
+    let wt_dirty = root.join("demo-wt-dirty");
+    git_ok(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/dirty",
+            wt_dirty.to_str().unwrap(),
+        ],
+    );
+    fs::write(wt_dirty.join("untracked.txt"), "dirty").unwrap();
+
+    // 1. Refuses to delete main worktree even if caller passes is_main_wt = false.
+    let err_main_flag = remove_local_worktree("m1", "m1", true, &main_repo, false).unwrap_err();
+    assert!(err_main_flag.to_string().contains("主仓目录禁止"));
+    let err_main_git = remove_local_worktree("m1", "m1", false, &main_repo, false).unwrap_err();
+    assert!(err_main_git.to_string().contains("主仓目录禁止"));
+    assert!(main_repo.exists());
+
+    // 2. Refuses remote machine worktree.
+    let err_remote = remove_local_worktree("m1", "m2", false, &wt_clean, false).unwrap_err();
+    assert!(err_remote.to_string().contains("远端机器 m2"));
+    assert!(wt_clean.exists());
+
+    // 3. Clean linked worktree is safely removed without --force.
+    remove_local_worktree("m1", "m1", false, &wt_clean, false).unwrap();
+    assert!(!wt_clean.exists());
+
+    // 4. Dirty linked worktree fails without force, succeeds with force = true.
+    assert!(remove_local_worktree("m1", "m1", false, &wt_dirty, false).is_err());
+    assert!(wt_dirty.exists());
+    remove_local_worktree("m1", "m1", false, &wt_dirty, true).unwrap();
+    assert!(!wt_dirty.exists());
+}
+
+#[test]
+fn test_cli_help_includes_ui_subcommand_and_version() {
+    let tmp = TempDir::new().unwrap();
+    let help = run_cli(&["--help"], tmp.path());
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("ui"), "help output missing ui: {stdout}");
+    assert!(
+        stdout.contains("TUI") || stdout.contains("看板"),
+        "help output missing TUI description: {stdout}"
+    );
+
+    let ver = run_cli(&["--version"], tmp.path());
+    assert!(ver.status.success());
+    let ver_out = String::from_utf8_lossy(&ver.stdout);
+    assert!(ver_out.contains("0.2.0"), "unexpected version: {ver_out}");
 }

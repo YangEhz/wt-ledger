@@ -1,6 +1,6 @@
 // INPUT: 本地工作区目录路径、git 子进程输出与可选仓库过滤条件。
-// OUTPUT: DiscoveredWorktree 列表、cwd 仓库/分支探测结果，以及 pull/push 远端同步操作。
-// POS: Git 命令封装层，负责 worktree 扫描、合入/版本自动检测与远端台账同步。
+// OUTPUT: DiscoveredWorktree 列表、cwd 仓库/分支探测结果、安全删除 worktree 守卫，以及 pull/push 远端同步操作。
+// POS: Git 命令封装层，负责 worktree 扫描、合入/版本自动检测、安全移除与远端台账同步。
 
 use std::collections::HashSet;
 use std::fs;
@@ -549,4 +549,94 @@ pub fn git_push(repo_dir: &Path) -> Result<bool> {
         bail!("git push 失败：{}", push_res.stderr.trim());
     }
     Ok(true)
+}
+
+/// Resolve a ledger `worktree` field (relative to `workspace_root` or absolute) into an absolute path.
+pub fn resolve_worktree_abs(workspace_root: &Path, worktree_rel: &str) -> PathBuf {
+    let p = Path::new(worktree_rel);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        workspace_root.join(p)
+    }
+}
+
+/// Validate safety invariants before removing a local linked worktree.
+pub fn validate_worktree_delete(
+    current_machine: &str,
+    target_machine: &str,
+    is_main_wt: bool,
+    wt_abs: &Path,
+) -> Result<()> {
+    if is_main_wt {
+        bail!("主仓目录禁止通过 worktree remove 删除");
+    }
+    if target_machine != current_machine {
+        bail!("该 worktree 位于远端机器 {target_machine}，请在该机器上清理");
+    }
+    if !wt_abs.exists() {
+        bail!("worktree 路径不存在：{}", wt_abs.display());
+    }
+    Ok(())
+}
+
+/// Safely remove a local linked worktree via `git -C <main_repo> worktree remove [--force] -- <wt_abs>`.
+pub fn remove_local_worktree(
+    current_machine: &str,
+    target_machine: &str,
+    is_main_wt: bool,
+    wt_abs: &Path,
+    force: bool,
+) -> Result<()> {
+    validate_worktree_delete(current_machine, target_machine, is_main_wt, wt_abs)?;
+
+    let list_res = run_git(wt_abs, &["worktree", "list", "--porcelain"]);
+    if !list_res.success {
+        bail!("无法解析 worktree 所属主仓：{}", list_res.stderr.trim());
+    }
+    let blocks = parse_worktree_porcelain(&list_res.stdout);
+    let Some(main_block) = blocks.first().filter(|b| !b.path.is_empty()) else {
+        bail!("无法定位 worktree 所属主仓路径");
+    };
+    let main_repo_dir = PathBuf::from(&main_block.path);
+    let wt_canon = fs::canonicalize(wt_abs).unwrap_or_else(|_| wt_abs.to_path_buf());
+    let main_canon = fs::canonicalize(&main_repo_dir).unwrap_or_else(|_| main_repo_dir.clone());
+    if wt_canon == main_canon {
+        bail!("主仓目录禁止通过 worktree remove 删除");
+    }
+
+    let wt_str = wt_canon.to_string_lossy();
+    let args: Vec<&str> = if force {
+        vec!["worktree", "remove", "--force", "--", &wt_str]
+    } else {
+        vec!["worktree", "remove", "--", &wt_str]
+    };
+    let rm_res = run_git(&main_repo_dir, &args);
+    if !rm_res.success {
+        bail!("git worktree remove 失败：{}", rm_res.stderr.trim());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_delete_rejects_main_remote_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path();
+
+        let err_main = validate_worktree_delete("m1", "m1", true, existing).unwrap_err();
+        assert!(err_main.to_string().contains("主仓目录禁止"));
+
+        let err_remote = validate_worktree_delete("m1", "m2", false, existing).unwrap_err();
+        assert!(err_remote.to_string().contains("远端机器 m2"));
+
+        let missing = existing.join("no-such-wt");
+        let err_missing = validate_worktree_delete("m1", "m1", false, &missing).unwrap_err();
+        assert!(err_missing.to_string().contains("路径不存在"));
+
+        assert!(validate_worktree_delete("m1", "m1", false, existing).is_ok());
+    }
 }

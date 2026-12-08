@@ -16,6 +16,7 @@
 - **人机双友好**：
   - `branches.json`：稳定排序、向后兼容 v1、保留未知字段。
   - `BRANCHES.md`：跨仓同分支聚合为一行、5 列紧凑表格、支持仓名简写（`repo_aliases`）、已发版区 `<details>` 折叠。
+- **交互式全屏 TUI 看板（`wtl` / `wtl ui`）**：不带子命令直接运行 `wtl` 即可进入基于 `ratatui` 的暗色高对比度看板，支持键盘与鼠标点击/滚轮、实时搜索、勾选生成发版清单、以及带强安全守卫的 worktree 二次确认清理。
 - **只读僵尸巡检（`audit`）**：一键盘点各机器 worktree 数量、已合入/归档残留目录、以及超 N 天未提交的僵尸目录，完全只读不改文件。
 
 ## 安装
@@ -55,7 +56,33 @@ wtl audit --stale-days 14
 
 # 6. 分支合入或废弃后收尾
 wtl done --status merged
+
+# 7. 直接运行 wtl（或 wtl ui）进入全屏交互式 TUI 看板
+wtl
 ```
+
+## 交互式 TUI 看板
+
+直接敲 `wtl`（或 `wtl ui`）即可进入全屏交互式看板，支持键盘快捷键与鼠标点击/滚轮：
+
+| 快捷键 / 操作 | 功能说明 |
+| --- | --- |
+| `j` / `k` 或 `↓` / `↑` | 在当前焦点栏（左栏分支列表 / 右栏仓卡片）上下移动 |
+| `h` / `l` 或 `←` / `→` | 在左栏与右栏之间切换焦点（也可直接鼠标点击条目或卡片） |
+| `1` / `2` / `3` 或 `Tab` | 切换顶部页签：`Active`（活跃/待发版）、`Audit`（巡检残留与闲置）、`Done`（已发版/归档） |
+| `/` | 进入实时搜索（按分支/摘要/仓/版本过滤，`Enter`/`Esc` 退出输入，`Esc` 清除过滤） |
+| `Space` | 勾选/取消当前分支用于发版 |
+| `c` | 复制已勾选分支的发版清单到系统剪贴板 |
+| `v` | 弹窗设置目标版本号（批量更新该分支所有条目并重渲 `BRANCHES.md`） |
+| `e` | 弹窗编辑分支摘要并保存重渲 |
+| `r` | 在 `active` / `ready` 之间切换（写入 `manual_status = true`）并保存重渲 |
+| `d` | 标记分支为 `merged` / `archived` 并保存重渲 |
+| `o` | 在浏览器中打开 MR 链接（右栏打开当前仓 MR，左栏打开分支首个 MR） |
+| `y` | 复制当前选中仓（右栏）或首个本机 worktree 的完整绝对路径到剪贴板 |
+| `s` | 执行本机 `sync` 扫描并刷新看板 |
+| `p` | 执行 `pull` + `push` 与远端 `origin` 同步 |
+| `x` | 安全删除 worktree（仅右栏选中仓卡片或 `Audit` 页生效，拒绝删主仓与远端机器；干净目录需输入 `y` 回车，脏目录需严格输入 `DELETE` 回车） |
+| `q` / `Ctrl+C` | 干净退出并恢复终端状态 |
 
 ## 多机同步
 
@@ -90,6 +117,7 @@ wtl push
 
 | 命令 | 说明 |
 | --- | --- |
+| `wtl` / `wtl ui` | 启动全屏交互式 TUI 看板 |
 | `wtl init [--dir] [--machine] [--root] [--include-repos]` | 初始化台账目录与本机配置 |
 | `wtl sync [--root] [--machine] [--all-repos] [--include-repos] [--include-detached] [--include-default]` | 扫描工作区并更新本机状态 |
 | `wtl set [--repo] [--branch] [--summary] [--release] [--mr] [--status] [--notes] [--worktree] [--machine]` | 写入/更新人工元数据 |
@@ -115,6 +143,7 @@ src/
 ├── sync.rs    # sync / set / done 核心状态机（跨机隔离、manual_status 保护）
 ├── render.rs  # 按分支聚合渲染 5 列 BRANCHES.md 与 <details> 折叠区
 ├── audit.rs   # list 过滤表格与只读 audit 巡检报告（Unicode 宽度对齐）
+├── tui/       # 基于 ratatui + crossterm 的交互式全屏看板（mod / app 状态机 / ui 渲染）
 └── lib.rs     # 导出公共模块供集成测试使用
 tests/
 └── integration_test.rs  # 基于 tempfile 创建真实 Git 仓与 linked worktree 的端到端测试
