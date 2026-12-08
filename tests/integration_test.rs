@@ -1,0 +1,816 @@
+// INPUT: 临时 Git 仓库、linked worktree、模拟远端与遗留 v1 branches.json。
+// OUTPUT: 覆盖 init/sync/set/done/list/audit/render 与错误场景的端到端集成测试。
+// POS: wt-ledger 集成测试套件，验证真实 git 交互与跨机台账行为。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+use tempfile::TempDir;
+use wt_ledger::model::{load_ledger, Ledger, Status};
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_wt-ledger")
+}
+
+fn run_cli(args: &[&str], cwd: &Path) -> Output {
+    Command::new(bin_path())
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("WT_LEDGER_DIR")
+        .env_remove("WT_LEDGER_MACHINE")
+        .output()
+        .expect("failed to execute wt-ledger binary")
+}
+
+fn git_ok(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .expect("failed to execute git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed in {}: {}",
+        args,
+        cwd.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_git_repo(dir: &Path, branch: &str) {
+    fs::create_dir_all(dir).unwrap();
+    git_ok(dir, &["init", "-b", branch]);
+    git_ok(dir, &["config", "user.name", "Test User"]);
+    git_ok(dir, &["config", "user.email", "test@example.com"]);
+    fs::write(dir.join("README.md"), "# demo\n").unwrap();
+    git_ok(dir, &["add", "README.md"]);
+    git_ok(dir, &["commit", "-m", "chore: initial commit"]);
+}
+
+fn commit_file(dir: &Path, name: &str, content: &str, msg: &str) {
+    fs::write(dir.join(name), content).unwrap();
+    git_ok(dir, &["add", name]);
+    git_ok(dir, &["commit", "-m", msg]);
+}
+
+fn commit_file_with_date(dir: &Path, name: &str, content: &str, msg: &str, iso_date: &str) {
+    fs::write(dir.join(name), content).unwrap();
+    git_ok(dir, &["add", name]);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["commit", "-m", msg])
+        .env("GIT_AUTHOR_DATE", iso_date)
+        .env("GIT_COMMITTER_DATE", iso_date)
+        .output()
+        .expect("failed to run dated commit");
+    assert!(out.status.success(), "dated commit failed");
+}
+
+#[test]
+fn test_init_creates_ledger_and_isolated_config() {
+    let tmp = TempDir::new().unwrap();
+    let ledger_dir = tmp.path().join("my-ledger");
+    let cfg_path = tmp.path().join("cfg").join("config.json");
+
+    let out = run_cli(
+        &[
+            "init",
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--machine",
+            "box-a",
+            "--root",
+            tmp.path().to_str().unwrap(),
+            "--include-repos",
+            "repo-alpha,repo-beta",
+        ],
+        tmp.path(),
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(ledger_dir.join("branches.json").exists());
+    assert!(ledger_dir.join("BRANCHES.md").exists());
+    assert!(cfg_path.exists());
+
+    let ledger = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    assert_eq!(ledger.include_repos, vec!["repo-alpha", "repo-beta"]);
+
+    let cfg_json: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg_json["machine"], "box-a");
+}
+
+#[test]
+fn test_sync_discovers_feature_and_linked_worktree_and_detached_flag() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let ledger_dir = root.join("ledger");
+    let cfg_path = root.join("config.json");
+
+    let repo_a = root.join("alpha");
+    init_git_repo(&repo_a, "main");
+    git_ok(&repo_a, &["checkout", "-b", "feature/login"]);
+    commit_file(&repo_a, "login.txt", "ok", "feat: add login flow");
+
+    let wt_feature = root.join("alpha-wt-profile");
+    git_ok(
+        &repo_a,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/profile",
+            wt_feature.to_str().unwrap(),
+        ],
+    );
+    let wt_detached = root.join("alpha-wt-detached");
+    git_ok(
+        &repo_a,
+        &["worktree", "add", "--detach", wt_detached.to_str().unwrap()],
+    );
+
+    // Repo B stays on default branch `main` and should be skipped by default.
+    let repo_b = root.join("beta");
+    init_git_repo(&repo_b, "main");
+
+    let out = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            root.to_str().unwrap(),
+            "--machine",
+            "dev-1",
+        ],
+        root,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let ledger = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    let ids: Vec<&str> = ledger.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, vec!["alpha::feature/login", "alpha::feature/profile"]);
+    assert_eq!(ledger.entries[0].auto_summary, "feat: add login flow");
+
+    // Re-sync with --include-detached should include detached worktree.
+    let out2 = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            root.to_str().unwrap(),
+            "--machine",
+            "dev-1",
+            "--include-detached",
+        ],
+        root,
+    );
+    assert!(out2.status.success());
+    let ledger2 = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    assert!(ledger2
+        .entries
+        .iter()
+        .any(|e| e.branch.starts_with("detached@")));
+}
+
+#[test]
+fn test_include_repos_whitelist_all_repos_and_aliases() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let ledger_dir = root.join("ledger");
+    let cfg_path = root.join("config.json");
+
+    let repo_a = root.join("service_api");
+    init_git_repo(&repo_a, "feature/v2");
+    let repo_b = root.join("web_client");
+    init_git_repo(&repo_b, "feature/v2");
+
+    fs::create_dir_all(&ledger_dir).unwrap();
+    let mut initial = Ledger::empty("2026-01-01T00:00:00+00:00");
+    initial.include_repos = vec!["service_api".to_string()];
+    initial.repo_aliases = BTreeMap::from([
+        ("service_api".to_string(), "API".to_string()),
+        ("web_client".to_string(), "Web".to_string()),
+    ]);
+    fs::write(
+        ledger_dir.join("branches.json"),
+        serde_json::to_string_pretty(&initial).unwrap(),
+    )
+    .unwrap();
+
+    // Respects include_repos whitelist.
+    let out = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            root.to_str().unwrap(),
+            "--machine",
+            "m1",
+        ],
+        root,
+    );
+    assert!(out.status.success());
+    let ledger = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    assert_eq!(ledger.entries.len(), 1);
+    assert_eq!(ledger.entries[0].repo, "service_api");
+
+    // --all-repos overrides whitelist and renders both aliases aggregated on one row.
+    let out2 = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            root.to_str().unwrap(),
+            "--machine",
+            "m1",
+            "--all-repos",
+        ],
+        root,
+    );
+    assert!(out2.status.success());
+    let md = fs::read_to_string(ledger_dir.join("BRANCHES.md")).unwrap();
+    assert!(md.contains("| `feature/v2` | API, Web |"));
+}
+
+#[test]
+fn test_set_preserves_manual_metadata_and_manual_status_across_sync() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let ledger_dir = root.join("ledger");
+    let cfg_path = root.join("config.json");
+
+    let repo = root.join("app");
+    init_git_repo(&repo, "feature/pay");
+    commit_file(&repo, "pay.rs", "// pay", "feat: init payment");
+
+    let out = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "set",
+            "--repo",
+            "app",
+            "--branch",
+            "feature/pay",
+            "--summary",
+            "支付模块 | 支持退款\n含单元测试",
+            "--release",
+            "1.5.0",
+            "--mr",
+            "https://example.com/mr/42",
+            "--status",
+            "ready",
+            "--notes",
+            "waiting QA",
+        ],
+        root,
+    );
+    assert!(out.status.success());
+
+    // Sync afterwards should keep manual fields and manual_status.
+    let out2 = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            root.to_str().unwrap(),
+            "--machine",
+            "m1",
+        ],
+        root,
+    );
+    assert!(out2.status.success());
+
+    let ledger = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    let entry = &ledger.entries[0];
+    assert_eq!(entry.status, Status::Ready);
+    assert!(entry.manual_status);
+    assert_eq!(entry.release, "1.5.0");
+    assert_eq!(entry.notes, "waiting QA");
+    assert_eq!(entry.mr, "https://example.com/mr/42");
+
+    // Verify Markdown escaping of pipe and newline.
+    let md = fs::read_to_string(ledger_dir.join("BRANCHES.md")).unwrap();
+    assert!(md.contains("支付模块 \\| 支持退款<br>含单元测试"));
+    assert!(md.contains("[MR](https://example.com/mr/42)"));
+}
+
+#[test]
+fn test_cross_machine_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let ws1 = tmp.path().join("ws1");
+    let ws2 = tmp.path().join("ws2");
+    let ledger_dir = tmp.path().join("ledger");
+    let cfg_path = tmp.path().join("config.json");
+
+    init_git_repo(&ws1.join("core"), "feature/shared");
+    init_git_repo(&ws2.join("core"), "feature/shared");
+    init_git_repo(&ws2.join("extra"), "feature/only-m2");
+
+    // Sync m1
+    let out1 = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            ws1.to_str().unwrap(),
+            "--machine",
+            "m1",
+        ],
+        tmp.path(),
+    );
+    assert!(out1.status.success());
+
+    // Sync m2
+    let out2 = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            ws2.to_str().unwrap(),
+            "--machine",
+            "m2",
+        ],
+        tmp.path(),
+    );
+    assert!(out2.status.success());
+
+    let ledger = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    let shared = ledger
+        .entries
+        .iter()
+        .find(|e| e.id == "core::feature/shared")
+        .unwrap();
+    assert!(shared.machines.contains_key("m1"));
+    assert!(shared.machines.contains_key("m2"));
+
+    // Re-sync m1: must NOT remove m2's entries or machine records.
+    let out3 = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            ws1.to_str().unwrap(),
+            "--machine",
+            "m1",
+        ],
+        tmp.path(),
+    );
+    assert!(out3.status.success());
+
+    let ledger_after = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    let shared_after = ledger_after
+        .entries
+        .iter()
+        .find(|e| e.id == "core::feature/shared")
+        .unwrap();
+    assert!(shared_after.machines.contains_key("m1"));
+    assert!(shared_after.machines.contains_key("m2"));
+    assert!(ledger_after
+        .entries
+        .iter()
+        .any(|e| e.id == "extra::feature/only-m2" && e.machines.contains_key("m2")));
+}
+
+#[test]
+fn test_auto_detect_merge_main_release_and_version_tags() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("ws");
+    let bare = tmp.path().join("remote.git");
+    let ledger_dir = tmp.path().join("ledger");
+    let cfg_path = tmp.path().join("config.json");
+
+    fs::create_dir_all(&bare).unwrap();
+    git_ok(&bare, &["init", "--bare", "-b", "main"]);
+
+    let repo = root.join("svc");
+    init_git_repo(&repo, "main");
+    let base_sha = git_ok(&repo, &["rev-parse", "HEAD"]);
+    git_ok(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git_ok(&repo, &["push", "-u", "origin", "main"]);
+
+    // 1. Branch merged into origin/main
+    let wt_main = root.join("svc-wt-main-merged");
+    git_ok(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "fix/in-main",
+            wt_main.to_str().unwrap(),
+            &base_sha,
+        ],
+    );
+    commit_file(&wt_main, "m.txt", "1", "fix: in main");
+    git_ok(
+        &repo,
+        &["merge", "--no-ff", "fix/in-main", "-m", "merge fix"],
+    );
+    git_ok(&repo, &["push", "origin", "main"]);
+
+    // 2. Branch merged into origin/release/2.1.0 (branched from base_sha, not main)
+    let wt_rel = root.join("svc-wt-rel");
+    git_ok(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "fix/in-release",
+            wt_rel.to_str().unwrap(),
+            &base_sha,
+        ],
+    );
+    commit_file(&wt_rel, "r.txt", "1", "fix: in release");
+    git_ok(&repo, &["checkout", "-b", "release/2.1.0", &base_sha]);
+    git_ok(
+        &repo,
+        &["merge", "--no-ff", "fix/in-release", "-m", "merge rel"],
+    );
+    git_ok(&repo, &["push", "origin", "release/2.1.0"]);
+    git_ok(&repo, &["checkout", "main"]);
+
+    // 3. Branch tagged with 1.9.14_5093 (branched from base_sha)
+    let wt_tag1 = root.join("svc-wt-tag1");
+    git_ok(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/tag-underscore",
+            wt_tag1.to_str().unwrap(),
+            &base_sha,
+        ],
+    );
+    commit_file(&wt_tag1, "t1.txt", "1", "feat: tagged build");
+    git_ok(&wt_tag1, &["tag", "1.9.14_5093"]);
+
+    // 4. Branch tagged with v1.2.3 (branched from base_sha)
+    let wt_tag2 = root.join("svc-wt-tag2");
+    git_ok(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/tag-v",
+            wt_tag2.to_str().unwrap(),
+            &base_sha,
+        ],
+    );
+    commit_file(&wt_tag2, "t2.txt", "1", "feat: tagged semver");
+    git_ok(&wt_tag2, &["tag", "v1.2.3"]);
+
+    let out = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            root.to_str().unwrap(),
+            "--machine",
+            "m1",
+        ],
+        tmp.path(),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let ledger = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    let by_branch = |b: &str| ledger.entries.iter().find(|e| e.branch == b).unwrap();
+
+    let e_main = by_branch("fix/in-main");
+    assert!(e_main.merged_auto);
+    assert_eq!(e_main.released_in, "main");
+    assert_eq!(e_main.status, Status::Merged);
+
+    let e_rel = by_branch("fix/in-release");
+    assert!(e_rel.merged_auto);
+    assert_eq!(e_rel.released_in, "release/2.1.0");
+    assert_eq!(e_rel.release, "release/2.1.0");
+
+    let e_tag1 = by_branch("feat/tag-underscore");
+    assert_eq!(e_tag1.released_in, "1.9.14");
+    assert_eq!(e_tag1.release, "1.9.14");
+
+    let e_tag2 = by_branch("feat/tag-v");
+    assert_eq!(e_tag2.released_in, "1.2.3");
+    assert_eq!(e_tag2.release, "1.2.3");
+
+    let md = fs::read_to_string(ledger_dir.join("BRANCHES.md")).unwrap();
+    assert!(md.contains("<details>"));
+    assert!(md.contains("### release/2.1.0"));
+    assert!(md.contains("### 1.9.14"));
+    assert!(md.contains("### 1.2.3"));
+    assert!(md.contains("### 已合入主干 / 已归档"));
+}
+
+#[test]
+fn test_audit_detects_leftovers_and_stale_worktrees_read_only() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("ws");
+    let ledger_dir = tmp.path().join("ledger");
+    let cfg_path = tmp.path().join("config.json");
+
+    let repo = root.join("proj");
+    init_git_repo(&repo, "feature/main-wt");
+
+    // Stale linked worktree with a commit 30 days ago.
+    let wt_stale = root.join("proj-wt-stale");
+    git_ok(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/stale",
+            wt_stale.to_str().unwrap(),
+        ],
+    );
+    commit_file_with_date(
+        &wt_stale,
+        "old.txt",
+        "old",
+        "wip: ancient commit",
+        "2025-01-01T10:00:00+00:00",
+    );
+
+    // Merged leftover linked worktree.
+    let wt_merged = root.join("proj-wt-merged");
+    git_ok(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/done-leftover",
+            wt_merged.to_str().unwrap(),
+        ],
+    );
+    commit_file(&wt_merged, "done.txt", "done", "feat: done");
+    git_ok(&wt_merged, &["tag", "v3.0.0"]);
+
+    let sync_out = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            root.to_str().unwrap(),
+            "--machine",
+            "m1",
+        ],
+        tmp.path(),
+    );
+    assert!(sync_out.status.success());
+
+    // Capture exact file bytes before audit to guarantee read-only behavior.
+    let json_before = fs::read(ledger_dir.join("branches.json")).unwrap();
+    let md_before = fs::read(ledger_dir.join("BRANCHES.md")).unwrap();
+
+    // Audit JSON mode (default excludes main worktree).
+    let audit_out = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "audit",
+            "--stale-days",
+            "14",
+            "--machine",
+            "m1",
+            "--json",
+        ],
+        tmp.path(),
+    );
+    assert!(audit_out.status.success());
+    let report: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert_eq!(report["summary_by_machine"]["m1"]["total"], 3);
+    assert_eq!(report["summary_by_machine"]["m1"]["linked"], 2);
+    assert_eq!(report["summary_by_machine"]["m1"]["main"], 1);
+    assert_eq!(report["merged_leftovers"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        report["merged_leftovers"][0]["branch"],
+        "feature/done-leftover"
+    );
+    assert_eq!(report["stale_worktrees"].as_array().unwrap().len(), 1);
+    assert_eq!(report["stale_worktrees"][0]["branch"], "feature/stale");
+
+    // Audit with --include-main + text output.
+    let audit_text = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "audit",
+            "--include-main",
+        ],
+        tmp.path(),
+    );
+    assert!(audit_text.status.success());
+    let stdout = String::from_utf8_lossy(&audit_text.stdout);
+    assert!(stdout.contains("Worktree 概览"));
+    assert!(stdout.contains("已合入/归档但未清理"));
+    assert!(stdout.contains("超 14 天未提交"));
+
+    // Verify files were untouched by audit.
+    assert_eq!(
+        json_before,
+        fs::read(ledger_dir.join("branches.json")).unwrap()
+    );
+    assert_eq!(md_before, fs::read(ledger_dir.join("BRANCHES.md")).unwrap());
+}
+
+#[test]
+fn test_backwards_compatible_with_legacy_v1_json() {
+    let tmp = TempDir::new().unwrap();
+    let ledger_dir = tmp.path().join("legacy");
+    let cfg_path = tmp.path().join("config.json");
+    fs::create_dir_all(&ledger_dir).unwrap();
+
+    // Minimal v1 JSON generated by older tooling (missing repo_aliases, optional booleans, is_main_wt).
+    let legacy_json = r#"{
+  "version": 1,
+  "updated_at": "2026-06-01T12:00:00+08:00",
+  "include_repos": ["repo-a"],
+  "entries": [
+    {
+      "id": "repo-a::fix/legacy",
+      "repo": "repo-a",
+      "branch": "fix/legacy",
+      "status": "active",
+      "release": "1.0.0",
+      "summary": "Legacy entry",
+      "auto_summary": "fix: legacy",
+      "mr": "",
+      "notes": "",
+      "machines": {
+        "host-1": {
+          "worktree": "repo-a",
+          "head": "1234567",
+          "dirty": 2,
+          "last_seen_at": "2026-06-01T12:00:00+08:00"
+        }
+      },
+      "created_at": "2026-06-01T12:00:00+08:00",
+      "updated_at": "2026-06-01T12:00:00+08:00"
+    }
+  ]
+}
+"#;
+    fs::write(ledger_dir.join("branches.json"), legacy_json).unwrap();
+
+    let list_out = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "list",
+            "--json",
+        ],
+        tmp.path(),
+    );
+    assert!(list_out.status.success());
+    let entries: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(entries.as_array().unwrap().len(), 1);
+    assert_eq!(entries[0]["id"], "repo-a::fix/legacy");
+
+    let render_out = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "render",
+        ],
+        tmp.path(),
+    );
+    assert!(render_out.status.success());
+    let md = fs::read_to_string(ledger_dir.join("BRANCHES.md")).unwrap();
+    assert!(md.contains("`fix/legacy`"));
+    assert!(md.contains("host-1 (dirty:2)"));
+}
+
+#[test]
+fn test_error_scenarios() {
+    let tmp = TempDir::new().unwrap();
+    let ledger_dir = tmp.path().join("ledger");
+    let cfg_path = tmp.path().join("config.json");
+    let non_git = tmp.path().join("not-a-repo");
+    fs::create_dir_all(&non_git).unwrap();
+
+    // 1. Sync with non-existent --root fails.
+    let missing_root: PathBuf = tmp.path().join("does-not-exist");
+    let out1 = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            missing_root.to_str().unwrap(),
+        ],
+        tmp.path(),
+    );
+    assert!(!out1.status.success());
+
+    // 2. `set` in a non-git directory without --repo/--branch fails.
+    let out2 = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "set",
+            "--summary",
+            "hello",
+        ],
+        &non_git,
+    );
+    assert!(!out2.status.success());
+
+    // 3. `done` on missing entry fails.
+    let out3 = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "done",
+            "--repo",
+            "ghost",
+            "--branch",
+            "feature/none",
+        ],
+        &non_git,
+    );
+    assert!(!out3.status.success());
+
+    // 4. `audit` with negative --stale-days fails.
+    let out4 = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "audit",
+            "--stale-days",
+            "-1",
+        ],
+        &non_git,
+    );
+    assert!(!out4.status.success());
+}

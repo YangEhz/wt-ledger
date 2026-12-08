@@ -1,0 +1,552 @@
+// INPUT: 本地工作区目录路径、git 子进程输出与可选仓库过滤条件。
+// OUTPUT: DiscoveredWorktree 列表、cwd 仓库/分支探测结果，以及 pull/push 远端同步操作。
+// POS: Git 命令封装层，负责 worktree 扫描、合入/版本自动检测与远端台账同步。
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
+
+use crate::model::{parse_release_branch_version, parse_tag_version};
+
+const AUTO_SUMMARY_MAX_CHARS: usize = 60;
+
+/// Captured result of running a `git -C <cwd> ...` command.
+#[derive(Debug, Clone)]
+pub struct GitOutput {
+    pub success: bool,
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// One parsed stanza from `git worktree list --porcelain`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeBlock {
+    pub path: String,
+    pub head: String,
+    pub branch: String,
+    pub detached: bool,
+    pub bare: bool,
+    pub prunable: bool,
+}
+
+/// Local worktree metadata discovered during `sync`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredWorktree {
+    pub repo: String,
+    pub branch: String,
+    pub worktree: String,
+    pub head: String,
+    pub dirty: usize,
+    pub auto_summary: String,
+    pub last_commit_at: String,
+    pub is_main_wt: bool,
+    pub merged_auto: bool,
+    pub released_in: String,
+}
+
+/// Execute `git -C <cwd> <args...>` without inheriting stdio.
+pub fn run_git(cwd: &Path, args: &[&str]) -> GitOutput {
+    match Command::new("git").arg("-C").arg(cwd).args(args).output() {
+        Ok(out) => GitOutput {
+            success: out.status.success(),
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        },
+        Err(err) => GitOutput {
+            success: false,
+            code: -1,
+            stdout: String::new(),
+            stderr: err.to_string(),
+        },
+    }
+}
+
+/// Parse `git worktree list --porcelain` output into structured blocks.
+pub fn parse_worktree_porcelain(output: &str) -> Vec<WorktreeBlock> {
+    let mut blocks = Vec::new();
+    let mut current: Option<WorktreeBlock> = None;
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if let Some(block) = current.take() {
+                blocks.push(block);
+            }
+            continue;
+        }
+        let block = current.get_or_insert_with(WorktreeBlock::default);
+        if let Some(val) = line.strip_prefix("worktree ") {
+            block.path = val.to_string();
+        } else if let Some(val) = line.strip_prefix("HEAD ") {
+            block.head = val.to_string();
+        } else if let Some(val) = line.strip_prefix("branch ") {
+            block.branch = val.to_string();
+        } else if line == "detached" {
+            block.detached = true;
+        } else if line == "bare" {
+            block.bare = true;
+        } else if line == "prunable" || line.starts_with("prunable ") {
+            block.prunable = true;
+        }
+    }
+    if let Some(block) = current {
+        blocks.push(block);
+    }
+    blocks
+}
+
+/// Count modified/untracked files reported by `git status --porcelain`.
+pub fn get_dirty_count(wt_path: &Path) -> usize {
+    let res = run_git(wt_path, &["status", "--porcelain"]);
+    if !res.success {
+        return 0;
+    }
+    res.stdout.lines().filter(|l| !l.trim().is_empty()).count()
+}
+
+/// Read the latest non-merge commit subject (falling back to any commit), truncated safely.
+pub fn get_commit_summary(wt_path: &Path, head_sha: &str) -> String {
+    let git_ref = if head_sha.is_empty() {
+        "HEAD"
+    } else {
+        head_sha
+    };
+    let primary = run_git(
+        wt_path,
+        &["log", "-1", "--no-merges", "--format=%s", git_ref],
+    );
+    let mut msg = if primary.success {
+        primary.stdout.trim().to_string()
+    } else {
+        String::new()
+    };
+    if msg.is_empty() {
+        let fallback = run_git(wt_path, &["log", "-1", "--format=%s", git_ref]);
+        if fallback.success {
+            msg = fallback.stdout.trim().to_string();
+        }
+    }
+    let first_line = msg.lines().next().unwrap_or("").trim();
+    if first_line.chars().count() > AUTO_SUMMARY_MAX_CHARS {
+        let truncated: String = first_line
+            .chars()
+            .take(AUTO_SUMMARY_MAX_CHARS - 1)
+            .collect();
+        format!("{truncated}…")
+    } else {
+        first_line.to_string()
+    }
+}
+
+/// Read the committer ISO-8601 timestamp for `head_sha`.
+pub fn get_last_commit_at(wt_path: &Path, head_sha: &str) -> String {
+    let git_ref = if head_sha.is_empty() {
+        "HEAD"
+    } else {
+        head_sha
+    };
+    let res = run_git(wt_path, &["log", "-1", "--format=%cI", git_ref]);
+    if res.success {
+        res.stdout.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Find the smallest semantic version tag containing `head_sha`.
+pub fn find_min_version_tag(wt_path: &Path, head_sha: &str) -> String {
+    let res = run_git(wt_path, &["tag", "--contains", head_sha]);
+    if !res.success {
+        return String::new();
+    }
+    let mut candidates: Vec<(Vec<u64>, String)> =
+        res.stdout.lines().filter_map(parse_tag_version).collect();
+    candidates.sort();
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, v)| v)
+        .unwrap_or_default()
+}
+
+/// Check whether `head_sha` is contained in `origin/release/<ver>` or `origin/main` (`origin/master`).
+pub fn find_remote_release_or_main(wt_path: &Path, head_sha: &str) -> (String, bool) {
+    let res = run_git(wt_path, &["branch", "-r", "--contains", head_sha]);
+    let mut release_candidates: Vec<(Vec<u64>, String)> = Vec::new();
+    let mut in_main = false;
+    if res.success {
+        for raw in res.stdout.lines() {
+            let trimmed = raw.trim();
+            let git_ref = match trimmed.split_once(" -> ") {
+                Some((_, target)) => target.trim(),
+                None => trimmed,
+            };
+            if git_ref == "origin/main" || git_ref == "origin/master" {
+                in_main = true;
+            } else if let Some(ver) = git_ref.strip_prefix("origin/release/") {
+                if let Some(nums) = parse_release_branch_version(ver) {
+                    release_candidates.push((nums, ver.to_string()));
+                }
+            }
+        }
+    }
+    if !in_main {
+        for main_ref in ["origin/main", "origin/master"] {
+            if run_git(
+                wt_path,
+                &["merge-base", "--is-ancestor", head_sha, main_ref],
+            )
+            .success
+            {
+                in_main = true;
+                break;
+            }
+        }
+    }
+    release_candidates.sort();
+    let rel_branch = release_candidates
+        .into_iter()
+        .next()
+        .map(|(_, ver)| format!("release/{ver}"))
+        .unwrap_or_default();
+    (rel_branch, in_main)
+}
+
+/// Purely local check of whether `head_sha` is already merged/released.
+pub fn detect_merge_and_release(wt_path: &Path, head_sha: &str) -> (bool, String) {
+    if head_sha.is_empty() || head_sha.chars().all(|c| c == '0') {
+        return (false, String::new());
+    }
+    let tag_ver = find_min_version_tag(wt_path, head_sha);
+    if !tag_ver.is_empty() {
+        return (true, tag_ver);
+    }
+    let (rel_branch, in_main) = find_remote_release_or_main(wt_path, head_sha);
+    if !rel_branch.is_empty() {
+        return (true, rel_branch);
+    }
+    if in_main {
+        return (true, "main".to_string());
+    }
+    (false, String::new())
+}
+
+/// Compute a relative path from `base` to `target` without external crates.
+fn diff_paths(target: &Path, base: &Path) -> PathBuf {
+    let target_comps: Vec<Component<'_>> = target.components().collect();
+    let base_comps: Vec<Component<'_>> = base.components().collect();
+    let common_len = target_comps
+        .iter()
+        .zip(base_comps.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut result = PathBuf::new();
+    for _ in common_len..base_comps.len() {
+        result.push("..");
+    }
+    for comp in &target_comps[common_len..] {
+        result.push(comp.as_os_str());
+    }
+    if result.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        result
+    }
+}
+
+/// Format `wt_path` relative to `root`.
+pub fn relative_worktree_path(wt_path: &Path, root: &Path) -> String {
+    let wt_res = fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+    let root_res = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let rel = wt_res
+        .strip_prefix(&root_res)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| diff_paths(&wt_res, &root_res));
+    rel.to_string_lossy().into_owned()
+}
+
+/// Extract display branch name (or `detached@<short_sha>`) from a porcelain block.
+pub fn extract_branch_name(block: &WorktreeBlock) -> Option<String> {
+    if let Some(name) = block.branch.strip_prefix("refs/heads/") {
+        return Some(name.to_string());
+    }
+    if !block.branch.is_empty() {
+        return Some(block.branch.clone());
+    }
+    if block.detached || !block.head.is_empty() {
+        let short_sha: String = if block.head.is_empty() {
+            "unknown".to_string()
+        } else {
+            block.head.chars().take(7).collect()
+        };
+        return Some(format!("detached@{short_sha}"));
+    }
+    None
+}
+
+fn scan_repo_worktrees(
+    repo_dir: &Path,
+    root: &Path,
+    seen_main_repos: &mut HashSet<PathBuf>,
+    allowed_repos: Option<&HashSet<String>>,
+    include_detached: bool,
+) -> Vec<DiscoveredWorktree> {
+    let res = run_git(repo_dir, &["worktree", "list", "--porcelain"]);
+    if !res.success {
+        eprintln!(
+            "[warn] 跳过无法解析的仓 {}: {}",
+            repo_dir.display(),
+            res.stderr.trim()
+        );
+        return Vec::new();
+    }
+    let blocks = parse_worktree_porcelain(&res.stdout);
+    let Some(first) = blocks.first().filter(|b| !b.path.is_empty()) else {
+        return Vec::new();
+    };
+    let main_path = fs::canonicalize(&first.path).unwrap_or_else(|_| PathBuf::from(&first.path));
+    let is_repo_tool = main_path.components().any(|c| c.as_os_str() == ".repo")
+        || main_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".git"));
+    let dedup_key = if is_repo_tool {
+        fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf())
+    } else {
+        main_path.clone()
+    };
+    if !seen_main_repos.insert(dedup_key.clone()) {
+        return Vec::new();
+    }
+    let repo_name = if is_repo_tool {
+        repo_dir.file_name()
+    } else {
+        main_path.file_name()
+    }
+    .and_then(|n| n.to_str())
+    .unwrap_or("")
+    .to_string();
+    if let Some(allowed) = allowed_repos {
+        if !allowed.contains(&repo_name) {
+            return Vec::new();
+        }
+    }
+    collect_block_items(
+        &blocks,
+        repo_dir,
+        &dedup_key,
+        &repo_name,
+        root,
+        is_repo_tool,
+        include_detached,
+    )
+}
+
+fn collect_block_items(
+    blocks: &[WorktreeBlock],
+    repo_dir: &Path,
+    main_wt_path: &Path,
+    repo_name: &str,
+    root: &Path,
+    is_repo_tool: bool,
+    include_detached: bool,
+) -> Vec<DiscoveredWorktree> {
+    let mut discovered = Vec::new();
+    for block in blocks {
+        if block.bare || block.prunable {
+            continue;
+        }
+        let is_detached = block.detached || block.branch.is_empty();
+        if is_detached && !include_detached {
+            continue;
+        }
+        let wt_path = if is_repo_tool {
+            repo_dir.to_path_buf()
+        } else {
+            PathBuf::from(&block.path)
+        };
+        if !wt_path.exists() {
+            continue;
+        }
+        let Some(branch) = extract_branch_name(block) else {
+            continue;
+        };
+        let (merged_auto, released_in) = detect_merge_and_release(&wt_path, &block.head);
+        let wt_canon = fs::canonicalize(&wt_path).unwrap_or_else(|_| wt_path.clone());
+        let main_canon =
+            fs::canonicalize(main_wt_path).unwrap_or_else(|_| main_wt_path.to_path_buf());
+        discovered.push(DiscoveredWorktree {
+            repo: repo_name.to_string(),
+            branch,
+            worktree: relative_worktree_path(&wt_path, root),
+            head: block.head.chars().take(7).collect(),
+            dirty: get_dirty_count(&wt_path),
+            auto_summary: get_commit_summary(&wt_path, &block.head),
+            last_commit_at: get_last_commit_at(&wt_path, &block.head),
+            is_main_wt: wt_canon == main_canon,
+            merged_auto,
+            released_in,
+        });
+    }
+    discovered
+}
+
+/// Scan all direct child git repositories under `root`, skipping `ledger_dir`.
+pub fn scan_root_worktrees(
+    root: &Path,
+    ledger_dir: &Path,
+    allowed_repos: Option<&HashSet<String>>,
+    include_detached: bool,
+) -> Result<Vec<DiscoveredWorktree>> {
+    if !root.is_dir() {
+        bail!("工作区根目录不存在或不是目录：{}", root.display());
+    }
+    let ledger_canon = fs::canonicalize(ledger_dir).ok();
+    let mut children: Vec<PathBuf> = fs::read_dir(root)
+        .with_context(|| format!("failed to list workspace root: {}", root.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    children.sort();
+
+    let mut discovered = Vec::new();
+    let mut seen_main_repos = HashSet::new();
+    for child in children {
+        if !child.is_dir() || !child.join(".git").exists() {
+            continue;
+        }
+        if let (Some(lc), Ok(cc)) = (&ledger_canon, fs::canonicalize(&child)) {
+            if lc == &cc {
+                continue;
+            }
+        }
+        discovered.extend(scan_repo_worktrees(
+            &child,
+            root,
+            &mut seen_main_repos,
+            allowed_repos,
+            include_detached,
+        ));
+    }
+    Ok(discovered)
+}
+
+/// Detect `(repo, branch)` from the current working directory if inside a git repo/worktree.
+pub fn detect_cwd_repo_branch(cwd: &Path) -> (Option<String>, Option<String>) {
+    let wt_res = run_git(cwd, &["worktree", "list", "--porcelain"]);
+    if !wt_res.success {
+        return (None, None);
+    }
+    let blocks = parse_worktree_porcelain(&wt_res.stdout);
+    let repo = blocks.first().filter(|b| !b.path.is_empty()).and_then(|b| {
+        let p = fs::canonicalize(&b.path).unwrap_or_else(|_| PathBuf::from(&b.path));
+        p.file_name().and_then(|n| n.to_str()).map(String::from)
+    });
+    let br_res = run_git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    if !br_res.success {
+        return (repo, None);
+    }
+    let mut branch = br_res.stdout.trim().to_string();
+    if branch == "HEAD" {
+        let sha_res = run_git(cwd, &["rev-parse", "--short", "HEAD"]);
+        let sha = if sha_res.success {
+            sha_res.stdout.trim().to_string()
+        } else {
+            "unknown".to_string()
+        };
+        branch = format!("detached@{sha}");
+    }
+    (repo, (!branch.is_empty()).then_some(branch))
+}
+
+/// Resolve `(repo, branch)` from explicit CLI arguments or auto-detect from `cwd`.
+pub fn resolve_repo_branch(
+    repo_arg: Option<&str>,
+    branch_arg: Option<&str>,
+    cwd: &Path,
+) -> Result<(String, String)> {
+    let (det_repo, det_branch) = if repo_arg.is_some() && branch_arg.is_some() {
+        (None, None)
+    } else {
+        detect_cwd_repo_branch(cwd)
+    };
+    let repo = repo_arg.map(String::from).or(det_repo);
+    let branch = branch_arg.map(String::from).or(det_branch);
+    match (repo, branch) {
+        (Some(r), Some(b)) if !r.is_empty() && !b.is_empty() => Ok((r, b)),
+        _ => bail!("无法确定 repo 或 branch，请通过 --repo 和 --branch 显式指定。"),
+    }
+}
+
+/// Ensure `repo_dir` is a git repo with an `origin` remote configured.
+pub fn check_origin_remote(repo_dir: &Path) -> Result<()> {
+    if !repo_dir.join(".git").exists() {
+        bail!(
+            "提示：{} 尚未初始化 git 仓库，跳过远程同步。",
+            repo_dir.display()
+        );
+    }
+    let res = run_git(repo_dir, &["remote", "get-url", "origin"]);
+    if !res.success {
+        bail!(
+            "提示：{} 未配置 git remote 'origin'，请先配置后再执行。",
+            repo_dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Run `git pull --rebase --autostash` inside the ledger directory.
+pub fn git_pull(repo_dir: &Path) -> Result<String> {
+    check_origin_remote(repo_dir)?;
+    let res = run_git(repo_dir, &["pull", "--rebase", "--autostash"]);
+    if !res.success {
+        bail!("git pull 失败：{}", res.stderr.trim());
+    }
+    Ok(res.stdout)
+}
+
+/// Stage `branches.json` & `BRANCHES.md`, commit if changed, and push to `origin`.
+pub fn git_push(repo_dir: &Path) -> Result<bool> {
+    check_origin_remote(repo_dir)?;
+    let add_res = run_git(repo_dir, &["add", "--", "branches.json", "BRANCHES.md"]);
+    if !add_res.success {
+        bail!("git add 失败：{}", add_res.stderr.trim());
+    }
+    let diff_res = run_git(
+        repo_dir,
+        &[
+            "diff",
+            "--cached",
+            "--quiet",
+            "--",
+            "branches.json",
+            "BRANCHES.md",
+        ],
+    );
+    if diff_res.success {
+        return Ok(false);
+    }
+    let commit_res = run_git(
+        repo_dir,
+        &[
+            "commit",
+            "-m",
+            "chore: update branch ledger",
+            "--",
+            "branches.json",
+            "BRANCHES.md",
+        ],
+    );
+    if !commit_res.success {
+        bail!("git commit 失败：{}", commit_res.stderr.trim());
+    }
+    let push_res = run_git(repo_dir, &["push"]);
+    if !push_res.success {
+        bail!("git push 失败：{}", push_res.stderr.trim());
+    }
+    Ok(true)
+}

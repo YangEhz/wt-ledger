@@ -1,0 +1,180 @@
+// INPUT: CLI 参数、环境变量（WT_LEDGER_DIR / WT_LEDGER_MACHINE）、配置文件与本机 hostname。
+// OUTPUT: AppConfig 读写函数以及台账目录、机器标识、工作区根目录的优先级解析逻辑。
+// POS: 配置与环境解析层，确保零硬编码并支持 --config 隔离测试。
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Persistent user configuration stored at `~/.config/wt-ledger/config.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<PathBuf>,
+}
+
+/// Default config path: `$XDG_CONFIG_HOME/wt-ledger/config.json` or `~/.config/wt-ledger/config.json`.
+pub fn default_config_path() -> Result<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return Ok(PathBuf::from(xdg).join("wt-ledger").join("config.json"));
+        }
+    }
+    let home = env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
+        .context("cannot determine home directory from HOME or USERPROFILE")?;
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("wt-ledger")
+        .join("config.json"))
+}
+
+/// Load `AppConfig` from the given path (or default path). Missing file returns default config.
+pub fn load_config(config_override: Option<&Path>) -> Result<AppConfig> {
+    let path = match config_override {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path()?,
+    };
+    if !path.exists() {
+        return Ok(AppConfig::default());
+    }
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read config: {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("invalid config JSON in {}", path.display()))
+}
+
+/// Save `AppConfig` to the given path (or default path), creating parent directories if needed.
+pub fn save_config(config_override: Option<&Path>, cfg: &AppConfig) -> Result<PathBuf> {
+    let path = match config_override {
+        Some(p) => p.to_path_buf(),
+        None => default_config_path()?,
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create config dir: {}", parent.display()))?;
+    }
+    let mut json = serde_json::to_string_pretty(cfg).context("failed to serialize config")?;
+    json.push('\n');
+    fs::write(&path, json)
+        .with_context(|| format!("failed to write config: {}", path.display()))?;
+    Ok(path)
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    env::var(key).ok().and_then(|v| {
+        let trimmed = v.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+/// Detect local hostname and strip a trailing `.local` suffix.
+pub fn detect_hostname() -> String {
+    let raw = Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| non_empty_env("HOSTNAME"))
+        .unwrap_or_else(|| "unknown".to_string());
+    strip_local_suffix(&raw)
+}
+
+fn strip_local_suffix(host: &str) -> String {
+    if host.len() > 6 && host[host.len() - 6..].eq_ignore_ascii_case(".local") {
+        host[..host.len() - 6].to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+/// Resolve machine identifier:
+/// `--machine` > `WT_LEDGER_MACHINE` > `config.machine` > local hostname (without `.local`).
+pub fn resolve_machine(cli_machine: Option<&str>, cfg: &AppConfig) -> String {
+    if let Some(m) = cli_machine.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_string();
+    }
+    if let Some(m) = non_empty_env("WT_LEDGER_MACHINE") {
+        return m;
+    }
+    if let Some(m) = cfg
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return m.to_string();
+    }
+    detect_hostname()
+}
+
+/// Resolve ledger directory:
+/// `--dir` > `WT_LEDGER_DIR` > `config.ledger_dir` > `cwd` (if `branches.json` exists) > `./branch-ledger`.
+pub fn resolve_ledger_dir(cli_dir: Option<&Path>, cfg: &AppConfig, cwd: &Path) -> PathBuf {
+    if let Some(dir) = cli_dir {
+        return dir.to_path_buf();
+    }
+    if let Some(env_dir) = non_empty_env("WT_LEDGER_DIR") {
+        return PathBuf::from(env_dir);
+    }
+    if let Some(cfg_dir) = &cfg.ledger_dir {
+        return cfg_dir.clone();
+    }
+    if cwd.join("branches.json").exists() {
+        return cwd.to_path_buf();
+    }
+    cwd.join("branch-ledger")
+}
+
+/// Resolve workspace root for `sync`:
+/// `--root` > `config.workspace_root` > parent of `ledger_dir` > `cwd`.
+pub fn resolve_workspace_root(
+    cli_root: Option<&Path>,
+    cfg: &AppConfig,
+    ledger_dir: &Path,
+    cwd: &Path,
+) -> PathBuf {
+    if let Some(root) = cli_root {
+        return root.to_path_buf();
+    }
+    if let Some(cfg_root) = &cfg.workspace_root {
+        return cfg_root.clone();
+    }
+    let resolved_ledger = fs::canonicalize(ledger_dir).unwrap_or_else(|_| ledger_dir.to_path_buf());
+    resolved_ledger
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cwd.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_dot_local_case_insensitively() {
+        assert_eq!(strip_local_suffix("dev-mac.local"), "dev-mac");
+        assert_eq!(strip_local_suffix("dev-mac.LOCAL"), "dev-mac");
+        assert_eq!(strip_local_suffix("dev-box"), "dev-box");
+    }
+
+    #[test]
+    fn ledger_dir_falls_back_to_cwd_when_branches_json_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("branches.json"), "{}").unwrap();
+        let resolved = resolve_ledger_dir(None, &AppConfig::default(), dir.path());
+        if env::var("WT_LEDGER_DIR").is_err() {
+            assert_eq!(resolved, dir.path());
+        }
+    }
+}
