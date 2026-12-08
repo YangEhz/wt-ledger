@@ -890,7 +890,7 @@ fn test_cli_help_includes_ui_subcommand_and_version() {
     let ver = run_cli(&["--version"], tmp.path());
     assert!(ver.status.success());
     let ver_out = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_out.contains("0.4.0"), "unexpected version: {ver_out}");
+    assert!(ver_out.contains("0.4.1"), "unexpected version: {ver_out}");
 }
 
 fn http_request(
@@ -1050,6 +1050,49 @@ fn test_web_server_api_token_guard_mutations_and_safe_worktree_delete() {
     assert_eq!(entry.summary, "Web 看板测试摘要");
     assert_eq!(entry.status, Status::Ready);
     assert!(entry.manual_status);
+
+    // 4b. POST /api/notes requires valid token, persists to disk, and supports /api/undo.
+    let notes_body = r#"{"branch":"feature/clean-wt","notes":"等待 Web 联调"}"#;
+    let (st_notes_no_tok, _) = http_request(addr, "POST", "/api/notes", None, Some(notes_body));
+    assert_eq!(st_notes_no_tok, 403);
+    let (st_notes_ok, notes_resp) =
+        http_request(addr, "POST", "/api/notes", Some(&token), Some(notes_body));
+    assert_eq!(st_notes_ok, 200, "body: {notes_resp}");
+    let notes_json: Value = serde_json::from_str(&notes_resp).unwrap();
+    assert_eq!(
+        notes_json["ledger"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["branch"] == "feature/clean-wt")
+            .unwrap()["notes"],
+        "等待 Web 联调"
+    );
+    let ledger_with_notes = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    assert_eq!(
+        ledger_with_notes
+            .entries
+            .iter()
+            .find(|e| e.branch == "feature/clean-wt")
+            .unwrap()
+            .notes,
+        "等待 Web 联调"
+    );
+
+    // Undo notes update -> restored to empty on disk and in response.
+    let (st_undo_notes, undo_notes_resp) =
+        http_request(addr, "POST", "/api/undo", Some(&token), Some("{}"));
+    assert_eq!(st_undo_notes, 200, "body: {undo_notes_resp}");
+    let ledger_after_notes_undo = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    assert_eq!(
+        ledger_after_notes_undo
+            .entries
+            .iter()
+            .find(|e| e.branch == "feature/clean-wt")
+            .unwrap()
+            .notes,
+        ""
+    );
 
     let md = fs::read_to_string(ledger_dir.join("BRANCHES.md")).unwrap();
     assert!(md.contains("2.3.0"));

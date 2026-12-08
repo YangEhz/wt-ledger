@@ -29,8 +29,10 @@ const BORDER_CARD: Color = Color::Rgb(40, 46, 69); // #282e45
 const BORDER_FOCUS: Color = Color::Rgb(122, 162, 247); // #7aa2f7
 const BORDER_DASH: Color = Color::Rgb(43, 48, 71); // #2b3047
 const FG_PRIMARY: Color = Color::Rgb(192, 202, 245); // #c0caf5
+const FG_SUMMARY: Color = Color::Rgb(169, 177, 214); // #a9b1d6
 const FG_MUTED: Color = Color::Rgb(108, 118, 153); // #6c7699
 const COLOR_CYAN: Color = Color::Rgb(125, 207, 255); // #7dcfff
+const COLOR_NOTES: Color = Color::Rgb(115, 218, 202); // #73daca
 const COLOR_GREEN: Color = Color::Rgb(158, 206, 106); // #9ece6a
 const COLOR_YELLOW: Color = Color::Rgb(224, 175, 104); // #e0af68
 const COLOR_RED: Color = Color::Rgb(247, 118, 142); // #f7768e
@@ -304,8 +306,10 @@ fn render_left_title_bar(frame: &mut Frame<'_>, app: &App, title: &str, area: Re
             ));
             right_spans.push(Span::styled(" ", Style::default().bg(BG_PANEL)));
         } else {
-            let placeholder =
-                truncate_to_width(" / 搜索分支或摘要... ", max_search_w.saturating_sub(1));
+            let placeholder = truncate_to_width(
+                " / 搜索分支、备注或摘要... ",
+                max_search_w.saturating_sub(1),
+            );
             right_spans.push(Span::styled(
                 placeholder,
                 Style::default().fg(FG_MUTED).bg(BG_BASE),
@@ -391,7 +395,7 @@ fn render_branch_list(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .iter()
         .map(|s| match s {
             ListSlot::GroupHeader(_) => 1,
-            ListSlot::BranchItem(_) => 3,
+            ListSlot::BranchItem(_) => 4,
         })
         .collect();
 
@@ -431,7 +435,7 @@ fn render_branch_list(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 if avail < 2 {
                     break;
                 }
-                let item_h = avail.min(3);
+                let item_h = avail.min(4);
                 let rect = Rect::new(list_area.x, y, list_area.width, item_h);
                 let row = &rows[*idx];
                 let selected = *idx == app.left_selected;
@@ -579,18 +583,29 @@ fn render_branch_item(
         line1.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
     }
 
-    // Line 2: indented repos + machines + MR count
+    // Line 2: indented human note (✎ <notes>) or fallback summary
+    let mut line2 = item_indent_prefix(selected, bg);
+    let note_trim = row.notes.trim();
+    let summary_trim = row.summary.trim();
+    let (note_text, note_fg) = if !note_trim.is_empty() {
+        (format!("✎ {}", single_line(note_trim)), COLOR_NOTES)
+    } else if !summary_trim.is_empty() && summary_trim != "-" {
+        (single_line(summary_trim), FG_SUMMARY)
+    } else {
+        (String::new(), FG_MUTED)
+    };
+    if !note_text.is_empty() {
+        let note_fit = truncate_to_width(&note_text, width.saturating_sub(4));
+        line2.push(Span::styled(note_fit, Style::default().fg(note_fg).bg(bg)));
+    }
+    pad_line_to_width(&mut line2, width, bg);
+
+    // Line 3: indented repos + machines + MR count
     let repos_str = collect_unique_repos(row).join(", ");
     let machines = collect_unique_machines(row);
     let mr_count = row.repos.iter().filter(|c| !c.mr.trim().is_empty()).count();
 
-    let mut line2: Vec<Span<'static>> = Vec::new();
-    if selected {
-        line2.push(Span::styled("▎", Style::default().fg(BORDER_FOCUS).bg(bg)));
-        line2.push(Span::styled("  ", Style::default().bg(bg)));
-    } else {
-        line2.push(Span::styled("   ", Style::default().bg(bg)));
-    }
+    let mut line3 = item_indent_prefix(selected, bg);
 
     let mr_label = if mr_count > 0 {
         format!("  {mr_count} MR")
@@ -605,34 +620,58 @@ fn render_branch_item(
     }
     let max_meta_w = width.saturating_sub(3 + mr_w + 1);
     let meta_fit = truncate_to_width(&meta_text, max_meta_w);
-    line2.push(Span::styled(meta_fit, Style::default().fg(FG_MUTED).bg(bg)));
+    line3.push(Span::styled(meta_fit, Style::default().fg(FG_MUTED).bg(bg)));
     if !mr_label.is_empty() {
-        line2.push(Span::styled(
+        line3.push(Span::styled(
             mr_label,
             Style::default().fg(BORDER_FOCUS).bg(bg),
         ));
     }
-    let l2_w = spans_width(&line2);
-    if width > l2_w {
-        line2.push(Span::styled(
-            " ".repeat(width - l2_w),
-            Style::default().bg(bg),
-        ));
-    }
+    pad_line_to_width(&mut line3, width, bg);
 
-    let content_rect = Rect::new(rect.x, rect.y, rect.width, rect.height.min(2));
+    let content_rect = Rect::new(rect.x, rect.y, rect.width, rect.height.min(3));
     frame.render_widget(
-        Paragraph::new(vec![Line::from(line1), Line::from(line2)]).style(Style::default().bg(bg)),
+        Paragraph::new(vec![
+            Line::from(line1),
+            Line::from(line2),
+            Line::from(line3),
+        ])
+        .style(Style::default().bg(bg)),
         content_rect,
     );
 
-    if rect.height >= 3 {
-        let gap_rect = Rect::new(rect.x, rect.y.saturating_add(2), rect.width, 1);
+    if rect.height >= 4 {
+        let gap_rect = Rect::new(rect.x, rect.y.saturating_add(3), rect.width, 1);
         frame.render_widget(
             Block::default().style(Style::default().bg(BG_PANEL)),
             gap_rect,
         );
     }
+}
+
+fn item_indent_prefix(selected: bool, bg: Color) -> Vec<Span<'static>> {
+    if selected {
+        vec![
+            Span::styled("▎", Style::default().fg(BORDER_FOCUS).bg(bg)),
+            Span::styled("  ", Style::default().bg(bg)),
+        ]
+    } else {
+        vec![Span::styled("   ", Style::default().bg(bg))]
+    }
+}
+
+fn pad_line_to_width(spans: &mut Vec<Span<'static>>, width: usize, bg: Color) {
+    let cur = spans_width(spans);
+    if width > cur {
+        spans.push(Span::styled(
+            " ".repeat(width - cur),
+            Style::default().bg(bg),
+        ));
+    }
+}
+
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn render_branch_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
@@ -708,7 +747,7 @@ fn render_branch_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5), // KV block (4 lines + 1 gap)
+            Constraint::Length(6), // KV block (5 lines + 1 gap)
             Constraint::Length(2), // Yellow section title + divider
             Constraint::Min(1),    // Repo cards
         ])
@@ -722,6 +761,20 @@ fn render_branch_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         machines_vec.join(", ")
     };
     let val_w = pad_w.saturating_sub(10) as usize;
+    let notes_span = if branch_row.notes.trim().is_empty() {
+        Span::styled(
+            truncate_to_width("未填（按 n 添加）", val_w),
+            Style::default().fg(FG_MUTED).bg(BG_PANEL),
+        )
+    } else {
+        Span::styled(
+            truncate_to_width(&single_line(branch_row.notes.trim()), val_w),
+            Style::default()
+                .fg(COLOR_NOTES)
+                .bg(BG_PANEL)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
     let release_span = if branch_row.release.is_empty() {
         Span::styled(
             truncate_to_width("未定（按 v 设置）", val_w),
@@ -738,9 +791,16 @@ fn render_branch_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     };
 
     let kv_lines = vec![
+        Line::from(vec![
+            Span::styled(
+                pad_label("备注", 10),
+                Style::default().fg(FG_MUTED).bg(BG_PANEL),
+            ),
+            notes_span,
+        ]),
         kv_line(
             "摘要",
-            truncate_to_width(&branch_row.summary, val_w),
+            truncate_to_width(&single_line(&branch_row.summary), val_w),
             FG_PRIMARY,
         ),
         kv_line(
@@ -1421,7 +1481,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
         None => {
             let hint = "h/l 切栏 · Space 勾选发版 ";
-            if w > 96 {
+            if w > 142 {
                 Some(Span::styled(
                     hint,
                     Style::default().fg(FG_MUTED).bg(BG_PANEL),
@@ -1447,6 +1507,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ("c", "复制清单"),
             ("v", "定版本"),
             ("e", "改摘要"),
+            ("n", "备注"),
         ],
         row1_key_budget,
     );
@@ -1577,6 +1638,39 @@ fn render_modal(frame: &mut Frame<'_>, modal: &Modal, area: Rect) {
             let block = Block::default()
                 .title(Span::styled(
                     " 编辑分支摘要 ",
+                    Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_FOCUS))
+                .style(Style::default().bg(BG_PANEL));
+            frame.render_widget(Paragraph::new(lines).block(block), popup);
+        }
+        Modal::EditNotes { branch, input } => {
+            let popup = centered_rect(68, 7, area);
+            frame.render_widget(Clear, popup);
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled(" 分支: ", Style::default().fg(FG_MUTED)),
+                    Span::styled(branch.clone(), Style::default().fg(FG_PRIMARY)),
+                ]),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(" 备注: ", Style::default().fg(COLOR_NOTES)),
+                    Span::styled(
+                        format!("{input}█"),
+                        Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " Enter 保存（留空清除）  |  Ctrl+U 清空  |  Esc 取消",
+                    Style::default().fg(FG_MUTED),
+                )),
+            ];
+            let block = Block::default()
+                .title(Span::styled(
+                    " 编辑分支备注 ",
                     Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
@@ -1917,7 +2011,7 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         assert_eq!(app.click_regions.tabs.len(), 3);
         assert_eq!(app.click_regions.left_items.len(), 1);
-        assert_eq!(app.click_regions.left_items[0].0.height, 3);
+        assert_eq!(app.click_regions.left_items[0].0.height, 4);
         assert_eq!(app.click_regions.right_cards.len(), 2);
 
         // Audit tab
@@ -1930,7 +2024,24 @@ mod tests {
         app.switch_tab(Tab::Done);
         terminal.draw(|f| render(f, &mut app)).unwrap();
         assert_eq!(app.click_regions.left_items.len(), 1);
+        assert_eq!(app.click_regions.left_items[0].0.height, 4);
         assert_eq!(app.click_regions.right_cards.len(), 1);
+    }
+
+    fn buffer_to_text(term: &mut Terminal<TestBackend>, app: &mut App) -> String {
+        term.draw(|f| render(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            let mut x = 0u16;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                x = x.saturating_add(sym.width().max(1) as u16);
+            }
+            out.push('\n');
+        }
+        out
     }
 
     #[test]
@@ -1939,31 +2050,46 @@ mod tests {
         let backend = TestBackend::new(120, 34);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        let render_text = |term: &mut Terminal<TestBackend>, a: &mut App| -> String {
-            term.draw(|f| render(f, a)).unwrap();
-            let buf = term.backend().buffer();
-            let mut out = String::new();
-            for y in 0..buf.area.height {
-                let mut x = 0u16;
-                while x < buf.area.width {
-                    let sym = buf[(x, y)].symbol();
-                    out.push_str(sym);
-                    x = x.saturating_add(sym.width().max(1) as u16);
-                }
-                out.push('\n');
-            }
-            out
-        };
-
-        let active_text = render_text(&mut terminal, &mut app);
+        let active_text = buffer_to_text(&mut terminal, &mut app);
         assert!(active_text.contains("ready"));
         assert!(active_text.contains("撤回"));
         assert!(active_text.contains("刷新"));
+        assert!(active_text.contains("备注"));
 
         app.switch_tab(Tab::Done);
-        let done_text = render_text(&mut terminal, &mut app);
+        let done_text = buffer_to_text(&mut terminal, &mut app);
         assert!(done_text.contains("放回活跃"));
         assert!(done_text.contains("撤回"));
         assert!(done_text.contains("刷新"));
+        assert!(done_text.contains("备注"));
+    }
+
+    #[test]
+    fn left_list_renders_user_notes_and_summary_fallback_and_detail_kv() {
+        let mut app = demo_app();
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Initially notes is empty -> left list falls back to summary, right KV shows empty hint.
+        let before = buffer_to_text(&mut terminal, &mut app);
+        assert!(before.contains("登录重构"));
+        assert!(before.contains("未填（按 n 添加）"));
+        assert!(before.contains("备注"));
+        assert!(!before.contains("✎ "));
+
+        // Set notes -> left list renders `✎ <notes>` and right KV shows notes.
+        app.ledger.entries[0].notes = "等后端联调".to_string();
+        app.rebuild_views();
+        let after = buffer_to_text(&mut terminal, &mut app);
+        assert!(after.contains("✎ 等后端联调"));
+        assert!(after.contains("等后端联调"));
+
+        // Opening EditNotes modal renders modal title.
+        app.modal = Some(Modal::EditNotes {
+            branch: "feature/login".to_string(),
+            input: "等后端联调".to_string(),
+        });
+        let modal_text = buffer_to_text(&mut terminal, &mut app);
+        assert!(modal_text.contains("编辑分支备注"));
     }
 }

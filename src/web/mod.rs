@@ -507,6 +507,7 @@ fn route_request(req: &HttpRequest, ctx: &WebContext) -> HttpResponse {
         },
         ("POST", "/api/release") => handle_set_release(&req.body, ctx),
         ("POST", "/api/summary") => handle_set_summary(&req.body, ctx),
+        ("POST", "/api/notes") => handle_set_notes(&req.body, ctx),
         ("POST", "/api/toggle-ready") => handle_toggle_ready(&req.body, ctx),
         ("POST", "/api/done") => handle_done(&req.body, ctx),
         ("POST", "/api/reopen") => handle_reopen(&req.body, ctx),
@@ -544,6 +545,12 @@ struct ReleaseReq {
 struct SummaryReq {
     branch: String,
     summary: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NotesReq {
+    branch: String,
+    notes: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -613,12 +620,16 @@ fn push_web_undo(ctx: &WebContext, desc: impl Into<String>, snapshot: Ledger) {
     stack.push((desc.into(), snapshot));
 }
 
-fn handle_set_release(body: &[u8], ctx: &WebContext) -> HttpResponse {
-    let req: ReleaseReq = match parse_json_body(body) {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
-    let branch = req.branch.trim();
+fn update_branch_entries<F>(
+    raw_branch: &str,
+    undo_prefix: &str,
+    ctx: &WebContext,
+    mut update_entry: F,
+) -> HttpResponse
+where
+    F: FnMut(&mut crate::model::Entry),
+{
+    let branch = raw_branch.trim();
     if branch.is_empty() {
         return HttpResponse::json_err(400, "Bad Request", "branch 不能为空");
     }
@@ -630,11 +641,10 @@ fn handle_set_release(body: &[u8], ctx: &WebContext) -> HttpResponse {
     };
     let prev_ledger = ledger.clone();
     let ts = now_iso();
-    let release = req.release.trim().to_string();
     let mut updated = 0usize;
     for entry in &mut ledger.entries {
         if entry.branch == branch {
-            entry.release.clone_from(&release);
+            update_entry(entry);
             entry.updated_at.clone_from(&ts);
             updated += 1;
         }
@@ -646,11 +656,22 @@ fn handle_set_release(body: &[u8], ctx: &WebContext) -> HttpResponse {
     if let Err(err) = save_ledger(&path, &mut ledger) {
         return HttpResponse::json_err(500, "Internal Server Error", &err.to_string());
     }
-    push_web_undo(ctx, format!("定版本 {branch}"), prev_ledger);
+    push_web_undo(ctx, format!("{undo_prefix} {branch}"), prev_ledger);
     match build_state_payload(ctx) {
         Ok(state) => HttpResponse::json_ok(&state),
         Err(err) => HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
     }
+}
+
+fn handle_set_release(body: &[u8], ctx: &WebContext) -> HttpResponse {
+    let req: ReleaseReq = match parse_json_body(body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let release = req.release.trim().to_string();
+    update_branch_entries(&req.branch, "定版本", ctx, |entry| {
+        entry.release.clone_from(&release);
+    })
 }
 
 fn handle_set_summary(body: &[u8], ctx: &WebContext) -> HttpResponse {
@@ -658,39 +679,21 @@ fn handle_set_summary(body: &[u8], ctx: &WebContext) -> HttpResponse {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let branch = req.branch.trim();
-    if branch.is_empty() {
-        return HttpResponse::json_err(400, "Bad Request", "branch 不能为空");
-    }
-    let _guard = ctx.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let path = data_path(ctx);
-    let mut ledger = match load_ledger(&path) {
-        Ok(l) => l,
-        Err(err) => return HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
-    };
-    let prev_ledger = ledger.clone();
-    let ts = now_iso();
     let summary = req.summary.trim().to_string();
-    let mut updated = 0usize;
-    for entry in &mut ledger.entries {
-        if entry.branch == branch {
-            entry.summary.clone_from(&summary);
-            entry.updated_at.clone_from(&ts);
-            updated += 1;
-        }
-    }
-    if updated == 0 {
-        return HttpResponse::json_err(404, "Not Found", &format!("未找到分支：{branch}"));
-    }
-    ledger.updated_at = ts;
-    if let Err(err) = save_ledger(&path, &mut ledger) {
-        return HttpResponse::json_err(500, "Internal Server Error", &err.to_string());
-    }
-    push_web_undo(ctx, format!("改摘要 {branch}"), prev_ledger);
-    match build_state_payload(ctx) {
-        Ok(state) => HttpResponse::json_ok(&state),
-        Err(err) => HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
-    }
+    update_branch_entries(&req.branch, "改摘要", ctx, |entry| {
+        entry.summary.clone_from(&summary);
+    })
+}
+
+fn handle_set_notes(body: &[u8], ctx: &WebContext) -> HttpResponse {
+    let req: NotesReq = match parse_json_body(body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let notes = req.notes.trim().to_string();
+    update_branch_entries(&req.branch, "改备注", ctx, |entry| {
+        entry.notes.clone_from(&notes);
+    })
 }
 
 fn handle_toggle_ready(body: &[u8], ctx: &WebContext) -> HttpResponse {

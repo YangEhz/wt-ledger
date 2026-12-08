@@ -90,6 +90,12 @@
   .item.selected { background: var(--sel); border-left-color: var(--border-active); }
   .item-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
   .branch-name { font-weight: 700; color: var(--text); word-break: break-all; }
+  .item-note {
+    font-size: 12px; margin-top: 2px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .item-note-user { color: #73daca; }
+  .item-note-summary { color: #a9b1d6; }
   .item-sub { color: var(--muted); font-size: 12px; margin-top: 2px; display: flex; gap: 8px; flex-wrap: wrap; }
   .badges { display: inline-flex; gap: 4px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
   .badge { padding: 1px 6px; border-radius: 3px; font-size: 11px; font-weight: 700; white-space: nowrap; }
@@ -212,7 +218,7 @@
 <div class="app">
   <div class="topbar">
     <div class="tabs">
-      <span class="brand">wtl v0.4.0</span>
+      <span class="brand">wtl v0.4.1</span>
       <div class="tab active" data-tab="active">[1] Active <span id="cnt-active"></span></div>
       <div class="tab" data-tab="audit">[2] Audit <span id="cnt-audit"></span></div>
       <div class="tab" data-tab="done">[3] Done <span id="cnt-done"></span></div>
@@ -230,7 +236,7 @@
     <div class="pane focused" id="left-pane">
       <div class="pane-title">
         <span id="left-title">分支列表</span>
-        <input class="search-input" id="search" placeholder="/ 搜索分支、摘要、仓或版本..." />
+        <input class="search-input" id="search" placeholder="/ 搜索分支、备注、摘要、仓或版本..." />
       </div>
       <div class="list" id="list"></div>
     </div>
@@ -255,6 +261,7 @@
       <span class="key-btn" data-key="copy-list"><kbd>c</kbd> 清单</span>
       <span class="key-btn" data-key="release"><kbd>v</kbd> 版本</span>
       <span class="key-btn" data-key="summary"><kbd>e</kbd> 摘要</span>
+      <span class="key-btn" data-key="notes"><kbd>n</kbd> 备注</span>
       <span class="key-btn" data-key="ready"><kbd>r</kbd> <span id="key-r-label">ready</span></span>
       <span class="key-btn" data-key="done"><kbd>d</kbd> 归档</span>
       <span class="key-btn" data-key="undo"><kbd>z</kbd> 撤回</span>
@@ -387,6 +394,7 @@ function groupBranches() {
       (list.find(e => e.summary)?.summary) ||
       (list.find(e => e.auto_summary)?.auto_summary) ||
       '-';
+    const notes = (list.find(e => (e.notes || '').trim())?.notes || '').trim();
     const repos = [...new Set(list.map(e => shortRepo(e.repo)))].sort();
     const machines = [...new Set(list.flatMap(e => Object.keys(e.machines || {})))].sort();
     const dirty = list.reduce(
@@ -402,6 +410,7 @@ function groupBranches() {
       anyMerged,
       release: releases[0] || '',
       summary,
+      notes,
       repos,
       machines,
       dirty,
@@ -470,6 +479,8 @@ function currentItems() {
     !q ||
     g.branch.toLowerCase().includes(q) ||
     g.summary.toLowerCase().includes(q) ||
+    g.notes.toLowerCase().includes(q) ||
+    g.entries.some(e => (e.notes || '').toLowerCase().includes(q)) ||
     g.repos.join(',').toLowerCase().includes(q) ||
     g.entries.some(e => e.repo.toLowerCase().includes(q)) ||
     g.release.toLowerCase().includes(q)
@@ -607,12 +618,18 @@ function render() {
       const dirtyBadge = it.dirty ? `<span class="badge b-dirty">dirty:${it.dirty}</span>` : '';
       const relBadge = it.release ? `<span class="badge b-rel">${escapeHtml(it.release)}</span>` : '';
       const pickMark = picked ? '<span class="badge b-pick">[✓发版]</span> ' : '';
+      const noteLine = it.notes
+        ? `<div class="item-note item-note-user">✎ ${escapeHtml(it.notes)}</div>`
+        : (it.summary && it.summary !== '-'
+            ? `<div class="item-note item-note-summary">${escapeHtml(it.summary)}</div>`
+            : '');
       html += `
         <div class="item${selCls}" data-left-idx="${idx}">
           <div class="item-top">
             <span class="branch-name">${arrow}${pickMark}${escapeHtml(it.branch)}</span>
             <span class="badges">${relBadge}${statusBadge}${dirtyBadge}</span>
           </div>
+          ${noteLine}
           <div class="item-sub">
             <span>${escapeHtml(it.repos.join(', '))}</span>
             ${it.machines.length ? `<span>[${escapeHtml(it.machines.join(', '))}]</span>` : ''}
@@ -740,6 +757,7 @@ function renderDetail(it) {
 
   detailEl.innerHTML = `
     <div class="kv">
+      <div class="k">备注</div><div class="v">${it.notes ? `<span style="color:#73daca;font-weight:700">${escapeHtml(it.notes)}</span>` : '<span style="color:var(--muted)">未填（按 n 添加）</span>'}</div>
       <div class="k">摘要</div><div class="v">${escapeHtml(it.summary)}</div>
       <div class="k">涉及仓</div><div class="v">${escapeHtml(it.repos.join(', '))}</div>
       <div class="k">所在机器</div><div class="v">${escapeHtml(it.machines.join(', ') || '-')}</div>
@@ -930,6 +948,16 @@ function openEditModal(kind) {
       <button class="btn" type="button" data-modal-action="cancel">取消 (Esc)</button>
       <button class="btn primary" type="button" data-modal-action="save">保存 (Enter)</button>
     `;
+  } else if (kind === 'notes') {
+    titleEl.textContent = `编辑分支备注 (${it.branch})`;
+    bodyEl.innerHTML = '<div class="info-banner">留空并确定可清除当前个人备注，将同步更新该分支下全部仓条目并重渲 BRANCHES.md。</div>';
+    inputEl.style.display = 'block';
+    inputEl.placeholder = '输入个人备注...';
+    inputEl.value = it.notes || '';
+    actionsEl.innerHTML = `
+      <button class="btn" type="button" data-modal-action="cancel">取消 (Esc)</button>
+      <button class="btn primary" type="button" data-modal-action="save">保存 (Enter)</button>
+    `;
   } else if (kind === 'done') {
     titleEl.textContent = `标记分支完成 (${it.branch})`;
     bodyEl.innerHTML = '<div class="info-banner">选择结束状态（会写入 manual_status = true 并同步重渲 BRANCHES.md）：</div>';
@@ -967,6 +995,9 @@ async function submitEditModal(doneStatus = null) {
     } else if (kind === 'summary') {
       state.payload = await apiPost('/api/summary', { branch, summary: val });
       setToast('已更新摘要并重渲 BRANCHES.md', 'success');
+    } else if (kind === 'notes') {
+      state.payload = await apiPost('/api/notes', { branch, notes: val });
+      setToast(val ? `已更新备注：${branch}` : `已清空备注：${branch}`, 'success');
     } else if (kind === 'done') {
       const status = doneStatus || 'merged';
       state.payload = await apiPost('/api/done', { branch, status });
@@ -1264,6 +1295,7 @@ document.querySelector('.keys').addEventListener('click', e => {
   else if (k === 'copy-list') copyReleaseList();
   else if (k === 'release') openEditModal('release');
   else if (k === 'summary') openEditModal('summary');
+  else if (k === 'notes') openEditModal('notes');
   else if (k === 'ready') handleRKey();
   else if (k === 'done') openEditModal('done');
   else if (k === 'undo') runUndo();
@@ -1340,6 +1372,7 @@ document.addEventListener('keydown', e => {
   else if (e.key === 'c') { e.preventDefault(); copyReleaseList(); }
   else if (e.key === 'v') { e.preventDefault(); openEditModal('release'); }
   else if (e.key === 'e') { e.preventDefault(); openEditModal('summary'); }
+  else if (e.key === 'n') { e.preventDefault(); openEditModal('notes'); }
   else if (e.key === 'r') { e.preventDefault(); handleRKey(); }
   else if (e.key === 'd') { e.preventDefault(); openEditModal('done'); }
   else if (e.key === 'z') { e.preventDefault(); runUndo(); }

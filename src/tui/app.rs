@@ -91,6 +91,10 @@ pub enum Modal {
         branch: String,
         input: String,
     },
+    EditNotes {
+        branch: String,
+        input: String,
+    },
     ConfirmDeleteWorktree {
         repo: String,
         branch: String,
@@ -159,6 +163,7 @@ pub struct BranchRow {
     pub branch: String,
     pub release: String,
     pub summary: String,
+    pub notes: String,
     pub status: Status,
     pub partial_merged: bool,
     pub total_dirty: usize,
@@ -510,6 +515,7 @@ impl App {
         match self.modal.as_mut()? {
             Modal::EditRelease { input, .. }
             | Modal::EditSummary { input, .. }
+            | Modal::EditNotes { input, .. }
             | Modal::ConfirmDeleteWorktree { input, .. } => Some(input),
         }
     }
@@ -523,6 +529,10 @@ impl App {
             }
             Modal::EditSummary { branch, input } => {
                 self.apply_branch_summary(&branch, input.trim());
+                None
+            }
+            Modal::EditNotes { branch, input } => {
+                self.apply_branch_notes(&branch, input.trim());
                 None
             }
             Modal::ConfirmDeleteWorktree {
@@ -625,6 +635,12 @@ impl App {
             }
             KeyCode::Char('e') => {
                 self.open_edit_summary();
+                None
+            }
+            KeyCode::Char('n') => {
+                if matches!(self.tab, Tab::Active | Tab::Done) {
+                    self.open_edit_notes();
+                }
                 None
             }
             KeyCode::Char('r') => {
@@ -802,6 +818,29 @@ impl App {
         });
     }
 
+    fn open_edit_notes(&mut self) {
+        let Some(branch) = self.active_branch_name() else {
+            return;
+        };
+        let current = self
+            .ledger
+            .entries
+            .iter()
+            .find_map(|e| {
+                if e.branch == branch {
+                    let trimmed = e.notes.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        self.modal = Some(Modal::EditNotes {
+            branch,
+            input: current,
+        });
+    }
+
     fn persist_ledger(&mut self) -> bool {
         let Some(path) = self.data_path.clone() else {
             return true;
@@ -849,22 +888,33 @@ impl App {
         }
     }
 
-    fn apply_branch_release(&mut self, branch: &str, release: &str) {
+    fn mutate_branch_entries(
+        &mut self,
+        branch: &str,
+        undo_desc: String,
+        mut update: impl FnMut(&mut Entry),
+    ) -> bool {
         let prev = self.ledger.clone();
         let ts = now_iso();
         let mut count = 0usize;
         for entry in &mut self.ledger.entries {
             if entry.branch == branch {
-                entry.release = release.to_string();
-                entry.updated_at = ts.clone();
+                update(entry);
+                entry.updated_at.clone_from(&ts);
                 count += 1;
             }
         }
         if count == 0 {
-            return;
+            return false;
         }
         self.ledger.updated_at = ts;
-        if self.commit_ledger_mutation(format!("定版本 {branch}"), prev) {
+        self.commit_ledger_mutation(undo_desc, prev)
+    }
+
+    fn apply_branch_release(&mut self, branch: &str, release: &str) {
+        if self.mutate_branch_entries(branch, format!("定版本 {branch}"), |e| {
+            e.release = release.to_string();
+        }) {
             let label = if release.is_empty() {
                 "已清空目标版本".to_string()
             } else {
@@ -875,22 +925,23 @@ impl App {
     }
 
     fn apply_branch_summary(&mut self, branch: &str, summary: &str) {
-        let prev = self.ledger.clone();
-        let ts = now_iso();
-        let mut count = 0usize;
-        for entry in &mut self.ledger.entries {
-            if entry.branch == branch {
-                entry.summary = summary.to_string();
-                entry.updated_at = ts.clone();
-                count += 1;
-            }
-        }
-        if count == 0 {
-            return;
-        }
-        self.ledger.updated_at = ts;
-        if self.commit_ledger_mutation(format!("改摘要 {branch}"), prev) {
+        if self.mutate_branch_entries(branch, format!("改摘要 {branch}"), |e| {
+            e.summary = summary.to_string();
+        }) {
             self.set_toast(ToastLevel::Success, format!("已更新摘要：{branch}"));
+        }
+    }
+
+    fn apply_branch_notes(&mut self, branch: &str, notes: &str) {
+        if self.mutate_branch_entries(branch, format!("改备注 {branch}"), |e| {
+            e.notes = notes.to_string();
+        }) {
+            let msg = if notes.is_empty() {
+                format!("已清空备注：{branch}")
+            } else {
+                format!("已更新备注：{branch}")
+            };
+            self.set_toast(ToastLevel::Success, msg);
         }
     }
 
@@ -1168,6 +1219,16 @@ fn first_summary(items: &[&Entry]) -> String {
     "-".to_string()
 }
 
+fn first_notes(items: &[&Entry]) -> String {
+    items
+        .iter()
+        .find_map(|e| {
+            let trimmed = e.notes.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .unwrap_or_default()
+}
+
 fn closed_version(items: &[&Entry]) -> String {
     let mut rels: Vec<&str> = items
         .iter()
@@ -1226,6 +1287,7 @@ fn matches_branch_query(row: &BranchRow, query: &str) -> bool {
     }
     if row.branch.to_ascii_lowercase().contains(query)
         || row.summary.to_ascii_lowercase().contains(query)
+        || row.notes.to_ascii_lowercase().contains(query)
         || row.release.to_ascii_lowercase().contains(query)
     {
         return true;
@@ -1298,6 +1360,7 @@ fn build_branch_rows(ledger: &Ledger, query: &str) -> (Vec<BranchRow>, Vec<Branc
             branch,
             release,
             summary: first_summary(&items),
+            notes: first_notes(&items),
             status,
             partial_merged,
             total_dirty,
@@ -1926,5 +1989,86 @@ mod tests {
             Some(AppEffect::RunSync)
         );
         assert_eq!(app.handle_key(key(KeyCode::F(5))), Some(AppEffect::RunSync));
+    }
+
+    #[test]
+    fn edit_notes_filters_search_persists_and_supports_undo() {
+        let tmp = TempDir::new().unwrap();
+        let data_path = tmp.path().join("branches.json");
+        let mut app = App::new(
+            sample_ledger(tmp.path()),
+            Some(data_path.clone()),
+            tmp.path().to_path_buf(),
+            "host-a".to_string(),
+        );
+
+        // 1. Pressing `n` in Active opens EditNotes modal; Esc cancels without changes.
+        app.handle_key(key(KeyCode::Char('n')));
+        assert!(matches!(app.modal, Some(Modal::EditNotes { .. })));
+        type_text(&mut app, "草稿备注");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert!(app.selected_branch_row().unwrap().notes.is_empty());
+
+        // 2. Pressing `n`, typing notes, and Enter batch-updates all entries and persists.
+        app.handle_key(key(KeyCode::Char('n')));
+        type_text(&mut app, "等待 QA 回归");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert_eq!(app.selected_branch_row().unwrap().notes, "等待 QA 回归");
+        assert!(app
+            .ledger
+            .entries
+            .iter()
+            .filter(|e| e.branch == "feature/login")
+            .all(|e| e.notes == "等待 QA 回归"));
+        let disk = crate::model::load_ledger(&data_path).unwrap();
+        assert!(disk
+            .entries
+            .iter()
+            .filter(|e| e.branch == "feature/login")
+            .all(|e| e.notes == "等待 QA 回归"));
+        assert!(tmp.path().join("BRANCHES.md").exists());
+
+        // 3. Search filter (`/`) matches notes (case-insensitive).
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "qa 回归");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.active_rows.len(), 1);
+        assert_eq!(app.active_rows[0].branch, "feature/login");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.active_rows.len(), 3);
+
+        // 4. Pressing `n` in Done tab works and saving empty clears notes; `z` undoes step by step.
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.tab, Tab::Done);
+        app.handle_key(key(KeyCode::Char('n')));
+        type_text(&mut app, "已验证");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.done_rows[0].notes, "已验证");
+
+        app.handle_key(key(KeyCode::Char('n')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.done_rows[0].notes, "");
+
+        // Undo clearing notes in Done -> restores "已验证".
+        app.handle_key(key(KeyCode::Char('z')));
+        assert_eq!(app.done_rows[0].notes, "已验证");
+
+        // Undo setting notes in Done -> restores empty.
+        app.handle_key(key(KeyCode::Char('z')));
+        assert_eq!(app.done_rows[0].notes, "");
+
+        // Undo setting notes in Active -> restores empty on disk too.
+        app.handle_key(key(KeyCode::Char('1')));
+        app.handle_key(key(KeyCode::Char('z')));
+        assert!(app.selected_branch_row().unwrap().notes.is_empty());
+        let disk_after_undo = crate::model::load_ledger(&data_path).unwrap();
+        assert!(disk_after_undo
+            .entries
+            .iter()
+            .filter(|e| e.branch == "feature/login")
+            .all(|e| e.notes.is_empty()));
     }
 }
