@@ -1422,14 +1422,20 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     // Row 2: Secondary keycaps
     if inner.height >= 2 {
+        let r_label = if app.tab == Tab::Done {
+            "放回活跃"
+        } else {
+            "ready"
+        };
         let row2_keys = keycap_spans_fitting(
             &[
-                ("r", "ready"),
+                ("r", r_label),
                 ("d", "归档"),
+                ("z", "撤回"),
                 ("o", "开 MR"),
                 ("y", "复制路径"),
                 ("x", "删除 WT"),
-                ("s", "同步"),
+                ("s", "刷新"),
                 ("p", "推拉"),
                 ("q", "退出"),
             ],
@@ -1887,5 +1893,39 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         assert_eq!(app.click_regions.left_items.len(), 1);
         assert_eq!(app.click_regions.right_cards.len(), 1);
+    }
+
+    #[test]
+    fn footer_displays_undo_and_dynamic_reopen_keycaps() {
+        let mut app = demo_app();
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let render_text = |term: &mut Terminal<TestBackend>, a: &mut App| -> String {
+            term.draw(|f| render(f, a)).unwrap();
+            let buf = term.backend().buffer();
+            let mut out = String::new();
+            for y in 0..buf.area.height {
+                let mut x = 0u16;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    out.push_str(sym);
+                    x = x.saturating_add(sym.width().max(1) as u16);
+                }
+                out.push('\n');
+            }
+            out
+        };
+
+        let active_text = render_text(&mut terminal, &mut app);
+        assert!(active_text.contains("ready"));
+        assert!(active_text.contains("撤回"));
+        assert!(active_text.contains("刷新"));
+
+        app.switch_tab(Tab::Done);
+        let done_text = render_text(&mut terminal, &mut app);
+        assert!(done_text.contains("放回活跃"));
+        assert!(done_text.contains("撤回"));
+        assert!(done_text.contains("刷新"));
     }
 }

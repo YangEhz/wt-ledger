@@ -890,7 +890,7 @@ fn test_cli_help_includes_ui_subcommand_and_version() {
     let ver = run_cli(&["--version"], tmp.path());
     assert!(ver.status.success());
     let ver_out = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_out.contains("0.3.0"), "unexpected version: {ver_out}");
+    assert!(ver_out.contains("0.3.1"), "unexpected version: {ver_out}");
 }
 
 fn http_request(
@@ -1113,6 +1113,138 @@ fn test_web_server_api_token_guard_mutations_and_safe_worktree_delete() {
         .find(|e| e.branch == "feature/clean-wt")
         .unwrap();
     assert!(!clean_entry.machines.contains_key("m1"));
+
+    server.stop();
+}
+
+#[test]
+fn test_web_server_reopen_and_undo_endpoints() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("ws");
+    let ledger_dir = tmp.path().join("ledger");
+    let cfg_path = tmp.path().join("config.json");
+
+    let main_repo = root.join("demo");
+    init_git_repo(&main_repo, "feature/main-wt");
+    let wt_feat = root.join("demo-wt-feat");
+    git_ok(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/reopen-me",
+            wt_feat.to_str().unwrap(),
+        ],
+    );
+    commit_file(&wt_feat, "feat.txt", "ok", "feat: reopen target");
+
+    let sync_out = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            root.to_str().unwrap(),
+            "--machine",
+            "m1",
+        ],
+        tmp.path(),
+    );
+    assert!(
+        sync_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+
+    let server = WebServer::bind(&ledger_dir, &root, "m1", 0)
+        .expect("bind local web server")
+        .spawn_background();
+    let addr = server.addr();
+    let token = server.token().to_string();
+
+    // 1. Token protection on /api/reopen and /api/undo.
+    let reopen_body = r#"{"branch":"feature/reopen-me"}"#;
+    let (st_reopen_no_tok, _) = http_request(addr, "POST", "/api/reopen", None, Some(reopen_body));
+    assert_eq!(st_reopen_no_tok, 403);
+    let (st_reopen_bad_tok, _) = http_request(
+        addr,
+        "POST",
+        "/api/reopen",
+        Some("wrong-token"),
+        Some(reopen_body),
+    );
+    assert_eq!(st_reopen_bad_tok, 403);
+
+    let (st_undo_no_tok, _) = http_request(addr, "POST", "/api/undo", None, Some("{}"));
+    assert_eq!(st_undo_no_tok, 403);
+    let (st_undo_bad_tok, _) =
+        http_request(addr, "POST", "/api/undo", Some("wrong-token"), Some("{}"));
+    assert_eq!(st_undo_bad_tok, 403);
+
+    // 2. Empty undo stack returns 400 with Chinese prompt.
+    let (st_undo_empty, empty_body) =
+        http_request(addr, "POST", "/api/undo", Some(&token), Some("{}"));
+    assert_eq!(st_undo_empty, 400);
+    assert!(
+        empty_body.contains("暂无可撤回操作"),
+        "unexpected: {empty_body}"
+    );
+
+    // 3. Mark done -> Reopen -> Verify Active + manual_status = true -> Undo back to Merged -> Undo back to Active.
+    let done_body = r#"{"branch":"feature/reopen-me","status":"merged"}"#;
+    let (st_done, _) = http_request(addr, "POST", "/api/done", Some(&token), Some(done_body));
+    assert_eq!(st_done, 200);
+
+    let (st_reopen, _) = http_request(addr, "POST", "/api/reopen", Some(&token), Some(reopen_body));
+    assert_eq!(st_reopen, 200);
+
+    let ledger_reopened = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    let entry_reopened = ledger_reopened
+        .entries
+        .iter()
+        .find(|e| e.branch == "feature/reopen-me")
+        .unwrap();
+    assert_eq!(entry_reopened.status, Status::Active);
+    assert!(entry_reopened.manual_status);
+
+    // Undo reopen -> back to Merged.
+    let (st_undo_1, undo_body_1) =
+        http_request(addr, "POST", "/api/undo", Some(&token), Some("{}"));
+    assert_eq!(st_undo_1, 200, "body: {undo_body_1}");
+    let undo_json_1: Value = serde_json::from_str(&undo_body_1).unwrap();
+    assert!(undo_json_1["message"]
+        .as_str()
+        .unwrap()
+        .contains("已撤回："));
+    assert!(undo_json_1["state"]["ledger"]["entries"].is_array());
+
+    let ledger_after_u1 = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    let entry_after_u1 = ledger_after_u1
+        .entries
+        .iter()
+        .find(|e| e.branch == "feature/reopen-me")
+        .unwrap();
+    assert_eq!(entry_after_u1.status, Status::Merged);
+
+    // Undo done -> back to initial Active (manual_status = false).
+    let (st_undo_2, undo_body_2) =
+        http_request(addr, "POST", "/api/undo", Some(&token), Some("{}"));
+    assert_eq!(st_undo_2, 200, "body: {undo_body_2}");
+    let ledger_after_u2 = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    let entry_after_u2 = ledger_after_u2
+        .entries
+        .iter()
+        .find(|e| e.branch == "feature/reopen-me")
+        .unwrap();
+    assert_eq!(entry_after_u2.status, Status::Active);
+    assert!(!entry_after_u2.manual_status);
+
+    // Stack is empty again -> 400.
+    let (st_undo_3, _) = http_request(addr, "POST", "/api/undo", Some(&token), Some("{}"));
+    assert_eq!(st_undo_3, 400);
 
     server.stop();
 }

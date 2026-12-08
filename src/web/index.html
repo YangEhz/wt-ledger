@@ -203,7 +203,7 @@
 <div class="app">
   <div class="topbar">
     <div class="tabs">
-      <span class="brand">wtl v0.3.0</span>
+      <span class="brand">wtl v0.3.1</span>
       <div class="tab active" data-tab="active">[1] Active <span id="cnt-active"></span></div>
       <div class="tab" data-tab="audit">[2] Audit <span id="cnt-audit"></span></div>
       <div class="tab" data-tab="done">[3] Done <span id="cnt-done"></span></div>
@@ -211,7 +211,7 @@
     <div class="meta">
       <span id="picked-info"></span>
       <span class="machine-pill" id="machine-pill">machine: -</span>
-      <button class="top-btn" id="btn-sync" type="button"><kbd>s</kbd> 同步</button>
+      <button class="top-btn" id="btn-sync" type="button"><kbd>s</kbd> 刷新</button>
       <button class="top-btn" id="btn-pull-push" type="button"><kbd>p</kbd> 推拉</button>
     </div>
   </div>
@@ -245,12 +245,13 @@
       <span class="key-btn" data-key="copy-list"><kbd>c</kbd> 清单</span>
       <span class="key-btn" data-key="release"><kbd>v</kbd> 版本</span>
       <span class="key-btn" data-key="summary"><kbd>e</kbd> 摘要</span>
-      <span class="key-btn" data-key="ready"><kbd>r</kbd> ready</span>
+      <span class="key-btn" data-key="ready"><kbd>r</kbd> <span id="key-r-label">ready</span></span>
       <span class="key-btn" data-key="done"><kbd>d</kbd> 归档</span>
+      <span class="key-btn" data-key="undo"><kbd>z</kbd> 撤回</span>
       <span class="key-btn" data-key="open-mr"><kbd>o</kbd> MR</span>
       <span class="key-btn" data-key="copy-path"><kbd>y</kbd> 路径</span>
       <span class="key-btn" data-key="delete"><kbd>x</kbd> 删除</span>
-      <span class="key-btn" data-key="sync"><kbd>s</kbd> 同步</span>
+      <span class="key-btn" data-key="sync"><kbd>s</kbd> 刷新</span>
       <span class="key-btn" data-key="pull-push"><kbd>p</kbd> 推拉</span>
     </div>
     <span class="toast info" id="toast">正在加载台账...</span>
@@ -352,6 +353,7 @@ async function apiPost(path, body = {}) {
 
 function setBusy(v) {
   state.busy = v;
+  document.getElementById('btn-reload').disabled = v;
   document.getElementById('btn-sync').disabled = v;
   document.getElementById('btn-pull-push').disabled = v;
 }
@@ -517,6 +519,7 @@ function render() {
   document.querySelectorAll('.tab').forEach(el => {
     el.classList.toggle('active', el.dataset.tab === state.tab);
   });
+  document.getElementById('key-r-label').textContent = state.tab === 'done' ? '放回活跃' : 'ready';
 
   document.getElementById('left-pane').classList.toggle('focused', state.focus === 'left');
   document.getElementById('right-pane').classList.toggle('focused', state.focus === 'right');
@@ -972,6 +975,55 @@ async function toggleReady() {
   }
 }
 
+async function reopenBranch() {
+  const it = currentSelectedBranch();
+  if (!it || state.tab !== 'done' || state.busy) return;
+  setBusy(true);
+  try {
+    state.payload = await apiPost('/api/reopen', { branch: it.branch });
+    setToast(`已放回活跃：${it.branch}`, 'success');
+    render();
+  } catch (err) {
+    setToast(err.message, 'error');
+  } finally {
+    setBusy(false);
+  }
+}
+
+function handleRKey() {
+  if (state.tab === 'done') return reopenBranch();
+  return toggleReady();
+}
+
+async function runUndo() {
+  if (state.busy) return;
+  setBusy(true);
+  try {
+    const res = await apiPost('/api/undo', {});
+    state.payload = res.state;
+    setToast(res.message || '已撤回上一步操作', 'success');
+    render();
+  } catch (err) {
+    setToast(err.message, err.message.includes('暂无可撤回') ? 'warn' : 'error');
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function reloadState() {
+  if (state.busy) return;
+  setBusy(true);
+  try {
+    state.payload = await apiGet('/api/state');
+    setToast('已刷新台账', 'success');
+    render();
+  } catch (err) {
+    setToast(`刷新失败：${err.message}`, 'error');
+  } finally {
+    setBusy(false);
+  }
+}
+
 async function runSync() {
   if (state.busy) return;
   setBusy(true);
@@ -1173,8 +1225,9 @@ document.querySelector('.keys').addEventListener('click', e => {
   else if (k === 'copy-list') copyReleaseList();
   else if (k === 'release') openEditModal('release');
   else if (k === 'summary') openEditModal('summary');
-  else if (k === 'ready') toggleReady();
+  else if (k === 'ready') handleRKey();
   else if (k === 'done') openEditModal('done');
+  else if (k === 'undo') runUndo();
   else if (k === 'open-mr') openMrLink();
   else if (k === 'copy-path') copyWorktreePath();
   else if (k === 'delete') triggerDelete();
@@ -1248,12 +1301,13 @@ document.addEventListener('keydown', e => {
   else if (e.key === 'c') { e.preventDefault(); copyReleaseList(); }
   else if (e.key === 'v') { e.preventDefault(); openEditModal('release'); }
   else if (e.key === 'e') { e.preventDefault(); openEditModal('summary'); }
-  else if (e.key === 'r') { e.preventDefault(); toggleReady(); }
+  else if (e.key === 'r') { e.preventDefault(); handleRKey(); }
   else if (e.key === 'd') { e.preventDefault(); openEditModal('done'); }
+  else if (e.key === 'z') { e.preventDefault(); runUndo(); }
   else if (e.key === 'o') { e.preventDefault(); openMrLink(); }
   else if (e.key === 'y') { e.preventDefault(); copyWorktreePath(); }
   else if (e.key === 'x') { e.preventDefault(); triggerDelete(); }
-  else if (e.key === 's') { e.preventDefault(); runSync(); }
+  else if (e.key === 's' || e.key === 'R' || e.key === 'F5') { e.preventDefault(); runSync(); }
   else if (e.key === 'p') { e.preventDefault(); runPullPush(); }
 });
 

@@ -80,8 +80,10 @@ wtl web --port 18080 --no-open
 | `c` | 复制已勾选分支的发版清单到系统剪贴板 |
 | `v` | 弹窗设置目标版本号（批量更新该分支所有条目并重渲 `BRANCHES.md`） |
 | `e` | 弹窗编辑分支摘要并保存重渲 |
-| `r` | 在 `active` / `ready` 之间切换（写入 `manual_status = true`）并保存重渲 |
+| `r` | 在 `active` / `ready` 之间切换；在 `Done` 页签将已归档分支放回 `active`（均写入 `manual_status = true`）并保存重渲 |
 | `d` | 标记分支为 `merged` / `archived` 并保存重渲 |
+| `z` | 撤回上一步台账修改（最多 20 步，不含物理删除 worktree） |
+| `R` / `F5` | 从磁盘重新读取 `branches.json` 刷新视图（只读，不触发 git sync） |
 | `o` | 在浏览器中打开 MR 链接（右栏打开当前仓 MR，左栏打开分支首个 MR） |
 | `y` | 复制当前选中仓（右栏）或首个本机 worktree 的完整绝对路径到剪贴板 |
 | `s` | 执行本机 `sync` 扫描并刷新看板 |

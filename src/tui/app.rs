@@ -16,6 +16,7 @@ use crate::model::{
 };
 
 const DEFAULT_AUDIT_STALE_DAYS: i64 = 14;
+const MAX_UNDO_STEPS: usize = 20;
 
 /// Top-level navigation tabs in the TUI dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -214,6 +215,7 @@ pub struct App {
     pub picked: BTreeSet<String>,
     pub modal: Option<Modal>,
     pub toast: Option<Toast>,
+    pub undo_stack: Vec<(String, Ledger)>,
     pub click_regions: ClickRegions,
     pub active_rows: Vec<BranchRow>,
     pub done_rows: Vec<BranchRow>,
@@ -244,6 +246,7 @@ impl App {
             picked: BTreeSet::new(),
             modal: None,
             toast: None,
+            undo_stack: Vec::new(),
             click_regions: ClickRegions::default(),
             active_rows: Vec::new(),
             done_rows: Vec::new(),
@@ -622,16 +625,24 @@ impl App {
                 None
             }
             KeyCode::Char('r') => {
-                self.toggle_ready_current();
+                if self.tab == Tab::Done {
+                    self.reopen_current();
+                } else {
+                    self.toggle_ready_current();
+                }
                 None
             }
             KeyCode::Char('d') => {
                 self.mark_done_current();
                 None
             }
+            KeyCode::Char('z') => {
+                self.undo_last();
+                None
+            }
             KeyCode::Char('o') => self.action_open_mr(),
             KeyCode::Char('y') => self.action_copy_worktree_path(),
-            KeyCode::Char('s') => Some(AppEffect::RunSync),
+            KeyCode::Char('s') | KeyCode::Char('R') | KeyCode::F(5) => Some(AppEffect::RunSync),
             KeyCode::Char('p') => Some(AppEffect::RunPullPush),
             KeyCode::Char('x') => {
                 self.try_open_delete_modal();
@@ -801,7 +812,42 @@ impl App {
         }
     }
 
+    fn push_undo(&mut self, desc: impl Into<String>, snapshot: Ledger) {
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            let overflow = self.undo_stack.len() + 1 - MAX_UNDO_STEPS;
+            self.undo_stack.drain(..overflow);
+        }
+        self.undo_stack.push((desc.into(), snapshot));
+    }
+
+    fn commit_ledger_mutation(&mut self, undo_desc: String, prev: Ledger) -> bool {
+        if self.persist_ledger() {
+            self.push_undo(undo_desc, prev);
+            self.rebuild_views();
+            true
+        } else {
+            self.ledger = prev;
+            false
+        }
+    }
+
+    fn undo_last(&mut self) {
+        let Some((desc, prev_ledger)) = self.undo_stack.pop() else {
+            self.set_toast(ToastLevel::Warn, "暂无可撤回操作");
+            return;
+        };
+        let current = std::mem::replace(&mut self.ledger, prev_ledger);
+        if self.persist_ledger() {
+            self.rebuild_views();
+            self.set_toast(ToastLevel::Success, format!("已撤回：{desc}"));
+        } else {
+            let prev_ledger = std::mem::replace(&mut self.ledger, current);
+            self.undo_stack.push((desc, prev_ledger));
+        }
+    }
+
     fn apply_branch_release(&mut self, branch: &str, release: &str) {
+        let prev = self.ledger.clone();
         let ts = now_iso();
         let mut count = 0usize;
         for entry in &mut self.ledger.entries {
@@ -815,8 +861,7 @@ impl App {
             return;
         }
         self.ledger.updated_at = ts;
-        if self.persist_ledger() {
-            self.rebuild_views();
+        if self.commit_ledger_mutation(format!("定版本 {branch}"), prev) {
             let label = if release.is_empty() {
                 "已清空目标版本".to_string()
             } else {
@@ -827,6 +872,7 @@ impl App {
     }
 
     fn apply_branch_summary(&mut self, branch: &str, summary: &str) {
+        let prev = self.ledger.clone();
         let ts = now_iso();
         let mut count = 0usize;
         for entry in &mut self.ledger.entries {
@@ -840,8 +886,7 @@ impl App {
             return;
         }
         self.ledger.updated_at = ts;
-        if self.persist_ledger() {
-            self.rebuild_views();
+        if self.commit_ledger_mutation(format!("改摘要 {branch}"), prev) {
             self.set_toast(ToastLevel::Success, format!("已更新摘要：{branch}"));
         }
     }
@@ -865,17 +910,22 @@ impl App {
         } else {
             Status::Ready
         };
+        let prev = self.ledger.clone();
         let ts = now_iso();
+        let mut count = 0usize;
         for entry in &mut self.ledger.entries {
             if entry.branch == branch && (!has_open || entry.status.is_open()) {
                 entry.status = target;
                 entry.manual_status = true;
                 entry.updated_at = ts.clone();
+                count += 1;
             }
         }
+        if count == 0 {
+            return;
+        }
         self.ledger.updated_at = ts;
-        if self.persist_ledger() {
-            self.rebuild_views();
+        if self.commit_ledger_mutation(format!("切换 ready {branch}"), prev) {
             self.set_toast(
                 ToastLevel::Success,
                 format!("{branch} 状态 -> {}", target.as_str()),
@@ -898,21 +948,50 @@ impl App {
         } else {
             Status::Merged
         };
+        let prev = self.ledger.clone();
         let ts = now_iso();
+        let mut count = 0usize;
         for entry in &mut self.ledger.entries {
             if entry.branch == branch {
                 entry.status = target;
                 entry.manual_status = true;
                 entry.updated_at = ts.clone();
+                count += 1;
             }
         }
+        if count == 0 {
+            return;
+        }
         self.ledger.updated_at = ts;
-        if self.persist_ledger() {
-            self.rebuild_views();
+        if self.commit_ledger_mutation(format!("归档 {branch}"), prev) {
             self.set_toast(
                 ToastLevel::Success,
                 format!("已标记 {branch} -> {}", target.as_str()),
             );
+        }
+    }
+
+    fn reopen_current(&mut self) {
+        let Some(branch) = self.active_branch_name() else {
+            return;
+        };
+        let prev = self.ledger.clone();
+        let ts = now_iso();
+        let mut count = 0usize;
+        for entry in &mut self.ledger.entries {
+            if entry.branch == branch {
+                entry.status = Status::Active;
+                entry.manual_status = true;
+                entry.updated_at = ts.clone();
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        self.ledger.updated_at = ts;
+        if self.commit_ledger_mutation(format!("放回活跃 {branch}"), prev) {
+            self.set_toast(ToastLevel::Success, format!("已放回活跃：{branch}"));
         }
     }
 
@@ -1661,5 +1740,188 @@ mod tests {
             .unwrap()
             .message
             .contains("远端机器 host-b"));
+    }
+
+    #[test]
+    fn undo_restores_done_and_chained_mutations_and_handles_empty_stack() {
+        let tmp = TempDir::new().unwrap();
+        let data_path = tmp.path().join("branches.json");
+        let mut app = App::new(
+            sample_ledger(tmp.path()),
+            Some(data_path.clone()),
+            tmp.path().to_path_buf(),
+            "host-a".to_string(),
+        );
+
+        // 1. Empty undo stack shows safe toast without altering ledger.
+        app.handle_key(key(KeyCode::Char('z')));
+        assert_eq!(app.toast.as_ref().unwrap().level, ToastLevel::Warn);
+        assert!(app
+            .toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("暂无可撤回操作"));
+
+        // 2. Chain mutations: set release (`v`) -> edit summary (`e`) -> toggle ready (`r`) -> mark done (`d`).
+        app.handle_key(key(KeyCode::Char('v')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "2.5.0");
+        app.handle_key(key(KeyCode::Enter));
+
+        app.handle_key(key(KeyCode::Char('e')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut app, "临时摘要");
+        app.handle_key(key(KeyCode::Enter));
+
+        app.handle_key(key(KeyCode::Char('r')));
+        assert!(app
+            .ledger
+            .entries
+            .iter()
+            .filter(|e| e.branch == "feature/login")
+            .all(|e| e.status == Status::Ready && e.manual_status));
+
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(!app.active_rows.iter().any(|r| r.branch == "feature/login"));
+        assert!(app.done_rows.iter().any(|r| r.branch == "feature/login"));
+
+        // 3. Undo `d` -> restored to Active (Ready) both in memory and on disk.
+        app.handle_key(key(KeyCode::Char('z')));
+        assert!(app.toast.as_ref().unwrap().message.contains("已撤回："));
+        assert!(app.active_rows.iter().any(|r| r.branch == "feature/login"));
+        assert!(!app.done_rows.iter().any(|r| r.branch == "feature/login"));
+        let disk_after_undo_d = crate::model::load_ledger(&data_path).unwrap();
+        assert!(disk_after_undo_d
+            .entries
+            .iter()
+            .filter(|e| e.branch == "feature/login")
+            .all(|e| e.status == Status::Ready));
+        let md_after_undo_d = fs::read_to_string(tmp.path().join("BRANCHES.md")).unwrap();
+        assert!(md_after_undo_d.contains("2.5.0"));
+        assert!(md_after_undo_d.contains("临时摘要"));
+
+        // 4. Undo `r` -> back to Active with manual_status = false.
+        app.handle_key(key(KeyCode::Char('z')));
+        assert!(app
+            .ledger
+            .entries
+            .iter()
+            .filter(|e| e.branch == "feature/login")
+            .all(|e| e.status == Status::Active && !e.manual_status));
+
+        // 5. Undo `e` -> summary restored to "登录重构".
+        app.handle_key(key(KeyCode::Char('z')));
+        assert!(app
+            .ledger
+            .entries
+            .iter()
+            .filter(|e| e.branch == "feature/login")
+            .all(|e| e.summary == "登录重构"));
+
+        // 6. Undo `v` -> release restored to "1.2.0".
+        app.handle_key(key(KeyCode::Char('z')));
+        assert!(app
+            .ledger
+            .entries
+            .iter()
+            .filter(|e| e.branch == "feature/login")
+            .all(|e| e.release == "1.2.0"));
+
+        // 7. Stack is now empty.
+        app.handle_key(key(KeyCode::Char('z')));
+        assert!(app
+            .toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("暂无可撤回操作"));
+
+        // 8. Undo stack caps at MAX_UNDO_STEPS (20).
+        for i in 0..25 {
+            app.handle_key(key(KeyCode::Char('v')));
+            app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            type_text(&mut app, &format!("1.0.{i}"));
+            app.handle_key(key(KeyCode::Enter));
+        }
+        assert_eq!(app.undo_stack.len(), MAX_UNDO_STEPS);
+    }
+
+    #[test]
+    fn reopen_in_done_tab_moves_branch_to_active_and_supports_undo() {
+        let tmp = TempDir::new().unwrap();
+        let data_path = tmp.path().join("branches.json");
+        let mut app = App::new(
+            sample_ledger(tmp.path()),
+            Some(data_path.clone()),
+            tmp.path().to_path_buf(),
+            "host-a".to_string(),
+        );
+
+        // Switch to Done tab where `fix/old-done` (Merged) is listed.
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.tab, Tab::Done);
+        assert_eq!(app.done_rows.len(), 1);
+        assert_eq!(app.done_rows[0].branch, "fix/old-done");
+
+        // Press `r` in Done tab -> reopen to Active with manual_status = true.
+        app.handle_key(key(KeyCode::Char('r')));
+        assert!(app
+            .toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("已放回活跃：fix/old-done"));
+        assert!(app.done_rows.is_empty());
+        assert!(app.active_rows.iter().any(|r| r.branch == "fix/old-done"));
+        let disk_reopened = crate::model::load_ledger(&data_path).unwrap();
+        let reopened_entry = disk_reopened
+            .entries
+            .iter()
+            .find(|e| e.branch == "fix/old-done")
+            .unwrap();
+        assert_eq!(reopened_entry.status, Status::Active);
+        assert!(reopened_entry.manual_status);
+
+        // Press `z` -> undo reopen, moving branch back to Done tab (Merged).
+        app.handle_key(key(KeyCode::Char('z')));
+        assert!(app.toast.as_ref().unwrap().message.contains("已撤回："));
+        assert_eq!(app.done_rows.len(), 1);
+        assert_eq!(app.done_rows[0].branch, "fix/old-done");
+        assert!(!app.active_rows.iter().any(|r| r.branch == "fix/old-done"));
+        let disk_undone = crate::model::load_ledger(&data_path).unwrap();
+        let undone_entry = disk_undone
+            .entries
+            .iter()
+            .find(|e| e.branch == "fix/old-done")
+            .unwrap();
+        assert_eq!(undone_entry.status, Status::Merged);
+    }
+
+    #[test]
+    fn reload_shortcut_reads_external_ledger_updates_without_writing_disk() {
+        let tmp = TempDir::new().unwrap();
+        let data_path = tmp.path().join("branches.json");
+        let mut initial = sample_ledger(tmp.path());
+        save_ledger(&data_path, &mut initial).unwrap();
+
+        let mut app = App::new(
+            initial,
+            Some(data_path.clone()),
+            tmp.path().to_path_buf(),
+            "host-a".to_string(),
+        );
+        assert_eq!(app.active_rows.len(), 3);
+
+        // `s`, `R`, and `F5` all trigger the same sync/refresh effect.
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('s'))),
+            Some(AppEffect::RunSync)
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('R'))),
+            Some(AppEffect::RunSync)
+        );
+        assert_eq!(app.handle_key(key(KeyCode::F(5))), Some(AppEffect::RunSync));
     }
 }

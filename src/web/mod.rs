@@ -28,18 +28,20 @@ const INDEX_HTML: &str = include_str!("index.html");
 const TOKEN_PLACEHOLDER: &str = "__WTL_SESSION_TOKEN__";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_UNDO_STEPS: usize = 20;
 const DEFAULT_AUDIT_STALE_DAYS: i64 = 14;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct WebContext {
     ledger_dir: PathBuf,
     workspace_root: PathBuf,
     machine: String,
     session_token: String,
     write_lock: Arc<Mutex<()>>,
+    undo_stack: Mutex<Vec<(String, Ledger)>>,
 }
 
 /// Bound local HTTP server ready to accept loopback requests.
@@ -104,6 +106,7 @@ impl WebServer {
             machine: machine.to_string(),
             session_token: generate_session_token(),
             write_lock: Arc::new(Mutex::new(())),
+            undo_stack: Mutex::new(Vec::new()),
         });
         Ok(Self {
             listener,
@@ -435,6 +438,8 @@ fn route_request(req: &HttpRequest, ctx: &WebContext) -> HttpResponse {
         ("POST", "/api/summary") => handle_set_summary(&req.body, ctx),
         ("POST", "/api/toggle-ready") => handle_toggle_ready(&req.body, ctx),
         ("POST", "/api/done") => handle_done(&req.body, ctx),
+        ("POST", "/api/reopen") => handle_reopen(&req.body, ctx),
+        ("POST", "/api/undo") => handle_undo(ctx),
         ("POST", "/api/sync") => handle_sync(ctx),
         ("POST", "/api/pull-push") => handle_pull_push(ctx),
         ("POST", "/api/delete-worktree") => handle_delete_worktree(&req.body, ctx),
@@ -481,6 +486,11 @@ struct DoneReq {
 }
 
 #[derive(Debug, Deserialize)]
+struct ReopenReq {
+    branch: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct DeleteWorktreeReq {
     repo: String,
     branch: String,
@@ -517,6 +527,15 @@ fn parse_json_body<T: for<'de> Deserialize<'de>>(
         .map_err(|err| HttpResponse::json_err(400, "Bad Request", &format!("JSON 解析失败：{err}")))
 }
 
+fn push_web_undo(ctx: &WebContext, desc: impl Into<String>, snapshot: Ledger) {
+    let mut stack = ctx.undo_stack.lock().unwrap_or_else(|e| e.into_inner());
+    if stack.len() >= MAX_UNDO_STEPS {
+        let overflow = stack.len() + 1 - MAX_UNDO_STEPS;
+        stack.drain(..overflow);
+    }
+    stack.push((desc.into(), snapshot));
+}
+
 fn handle_set_release(body: &[u8], ctx: &WebContext) -> HttpResponse {
     let req: ReleaseReq = match parse_json_body(body) {
         Ok(r) => r,
@@ -532,6 +551,7 @@ fn handle_set_release(body: &[u8], ctx: &WebContext) -> HttpResponse {
         Ok(l) => l,
         Err(err) => return HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
     };
+    let prev_ledger = ledger.clone();
     let ts = now_iso();
     let release = req.release.trim().to_string();
     let mut updated = 0usize;
@@ -549,6 +569,7 @@ fn handle_set_release(body: &[u8], ctx: &WebContext) -> HttpResponse {
     if let Err(err) = save_ledger(&path, &mut ledger) {
         return HttpResponse::json_err(500, "Internal Server Error", &err.to_string());
     }
+    push_web_undo(ctx, format!("定版本 {branch}"), prev_ledger);
     match build_state_payload(ctx) {
         Ok(state) => HttpResponse::json_ok(&state),
         Err(err) => HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
@@ -570,6 +591,7 @@ fn handle_set_summary(body: &[u8], ctx: &WebContext) -> HttpResponse {
         Ok(l) => l,
         Err(err) => return HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
     };
+    let prev_ledger = ledger.clone();
     let ts = now_iso();
     let summary = req.summary.trim().to_string();
     let mut updated = 0usize;
@@ -587,6 +609,7 @@ fn handle_set_summary(body: &[u8], ctx: &WebContext) -> HttpResponse {
     if let Err(err) = save_ledger(&path, &mut ledger) {
         return HttpResponse::json_err(500, "Internal Server Error", &err.to_string());
     }
+    push_web_undo(ctx, format!("改摘要 {branch}"), prev_ledger);
     match build_state_payload(ctx) {
         Ok(state) => HttpResponse::json_ok(&state),
         Err(err) => HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
@@ -608,6 +631,7 @@ fn handle_toggle_ready(body: &[u8], ctx: &WebContext) -> HttpResponse {
         Ok(l) => l,
         Err(err) => return HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
     };
+    let prev_ledger = ledger.clone();
     let any_ready = ledger
         .entries
         .iter()
@@ -638,6 +662,7 @@ fn handle_toggle_ready(body: &[u8], ctx: &WebContext) -> HttpResponse {
     if let Err(err) = save_ledger(&path, &mut ledger) {
         return HttpResponse::json_err(500, "Internal Server Error", &err.to_string());
     }
+    push_web_undo(ctx, format!("切换 ready {branch}"), prev_ledger);
     match build_state_payload(ctx) {
         Ok(state) => HttpResponse::json_ok(&state),
         Err(err) => HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
@@ -672,6 +697,7 @@ fn handle_done(body: &[u8], ctx: &WebContext) -> HttpResponse {
         Ok(l) => l,
         Err(err) => return HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
     };
+    let prev_ledger = ledger.clone();
     let ts = now_iso();
     let mut updated = 0usize;
     for entry in &mut ledger.entries {
@@ -689,8 +715,72 @@ fn handle_done(body: &[u8], ctx: &WebContext) -> HttpResponse {
     if let Err(err) = save_ledger(&path, &mut ledger) {
         return HttpResponse::json_err(500, "Internal Server Error", &err.to_string());
     }
+    push_web_undo(ctx, format!("归档 {branch}"), prev_ledger);
     match build_state_payload(ctx) {
         Ok(state) => HttpResponse::json_ok(&state),
+        Err(err) => HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
+    }
+}
+
+fn handle_reopen(body: &[u8], ctx: &WebContext) -> HttpResponse {
+    let req: ReopenReq = match parse_json_body(body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let branch = req.branch.trim();
+    if branch.is_empty() {
+        return HttpResponse::json_err(400, "Bad Request", "branch 不能为空");
+    }
+
+    let _guard = ctx.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let path = data_path(ctx);
+    let mut ledger = match load_ledger(&path) {
+        Ok(l) => l,
+        Err(err) => return HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
+    };
+    let prev_ledger = ledger.clone();
+    let ts = now_iso();
+    let mut updated = 0usize;
+    for entry in &mut ledger.entries {
+        if entry.branch == branch {
+            entry.status = Status::Active;
+            entry.manual_status = true;
+            entry.updated_at.clone_from(&ts);
+            updated += 1;
+        }
+    }
+    if updated == 0 {
+        return HttpResponse::json_err(404, "Not Found", &format!("未找到分支：{branch}"));
+    }
+    ledger.updated_at = ts;
+    if let Err(err) = save_ledger(&path, &mut ledger) {
+        return HttpResponse::json_err(500, "Internal Server Error", &err.to_string());
+    }
+    push_web_undo(ctx, format!("放回活跃 {branch}"), prev_ledger);
+    match build_state_payload(ctx) {
+        Ok(state) => HttpResponse::json_ok(&state),
+        Err(err) => HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
+    }
+}
+
+fn handle_undo(ctx: &WebContext) -> HttpResponse {
+    let _guard = ctx.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let popped = {
+        let mut stack = ctx.undo_stack.lock().unwrap_or_else(|e| e.into_inner());
+        stack.pop()
+    };
+    let Some((desc, mut prev_ledger)) = popped else {
+        return HttpResponse::json_err(400, "Bad Request", "暂无可撤回操作");
+    };
+    let path = data_path(ctx);
+    if let Err(err) = save_ledger(&path, &mut prev_ledger) {
+        let mut stack = ctx.undo_stack.lock().unwrap_or_else(|e| e.into_inner());
+        stack.push((desc, prev_ledger));
+        return HttpResponse::json_err(500, "Internal Server Error", &err.to_string());
+    }
+    let message = format!("已撤回：{desc}");
+    match build_state_payload(ctx) {
+        Ok(state) => HttpResponse::json_ok(&ActionPayload { message, state }),
         Err(err) => HttpResponse::json_err(500, "Internal Server Error", &err.to_string()),
     }
 }
