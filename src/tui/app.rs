@@ -14,6 +14,7 @@ use crate::git::{resolve_worktree_abs, validate_worktree_delete};
 use crate::model::{
     now_iso, save_ledger, short_repo_name, version_sort_key, Entry, Ledger, MachineState, Status,
 };
+use crate::update::UpdateNotice;
 
 const DEFAULT_AUDIT_STALE_DAYS: i64 = 14;
 const MAX_UNDO_STEPS: usize = 20;
@@ -221,6 +222,7 @@ pub struct App {
     pub done_rows: Vec<BranchRow>,
     pub audit_rows: Vec<AuditRow>,
     pub audit_summary: BTreeMap<String, MachineSummary>,
+    pub update_notice: UpdateNotice,
 }
 
 impl App {
@@ -252,6 +254,7 @@ impl App {
             done_rows: Vec::new(),
             audit_rows: Vec::new(),
             audit_summary: BTreeMap::new(),
+            update_notice: UpdateNotice::None,
         };
         app.rebuild_views();
         app

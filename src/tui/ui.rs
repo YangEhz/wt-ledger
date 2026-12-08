@@ -16,6 +16,7 @@ use crate::model::Status;
 use crate::tui::app::{
     App, AuditKind, AuditRow, BranchRow, ClickRegions, Focus, Modal, RepoCard, Tab, ToastLevel,
 };
+use crate::update::UpdateNotice;
 
 // Tokyo Night palette aligned with src/web/index.html
 const BG_BASE: Color = Color::Rgb(20, 22, 31); // #14161f
@@ -168,6 +169,43 @@ fn render_header(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             right_spans.push(Span::styled(" ", Style::default().bg(BG_PANEL)));
             right_w += pw + 1;
         }
+    }
+
+    let rem_for_update = avail_right.saturating_sub(right_w);
+    match &app.update_notice {
+        UpdateNotice::Installed(ver) => {
+            let full = format!(" ✓ Update installed ({ver}) · Restart to update ");
+            let compact = format!(" ✓ {ver} · Restart ");
+            let chosen = if display_width(&full) <= rem_for_update {
+                Some(full)
+            } else if display_width(&compact) <= rem_for_update {
+                Some(compact)
+            } else {
+                None
+            };
+            if let Some(label) = chosen {
+                let uw = display_width(&label);
+                right_spans.push(pill_span(label, COLOR_GREEN, BG_BADGE_READY));
+                right_w += uw;
+                if right_w < avail_right {
+                    right_spans.push(Span::styled(" ", Style::default().bg(BG_PANEL)));
+                    right_w += 1;
+                }
+            }
+        }
+        UpdateNotice::Available(ver) => {
+            let label = format!(" ↑ {ver} · wtl update ");
+            let uw = display_width(&label);
+            if uw <= rem_for_update {
+                right_spans.push(pill_span(label, COLOR_YELLOW, BG_BADGE_DIRTY));
+                right_w += uw;
+                if right_w < avail_right {
+                    right_spans.push(Span::styled(" ", Style::default().bg(BG_PANEL)));
+                    right_w += 1;
+                }
+            }
+        }
+        UpdateNotice::None => {}
     }
 
     let rem = avail_right.saturating_sub(right_w);

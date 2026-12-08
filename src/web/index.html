@@ -46,6 +46,15 @@
     background: #23283d; color: var(--cyan); border: 1px solid var(--border);
     padding: 2px 8px; border-radius: 4px; font-weight: 700;
   }
+  .update-pill {
+    padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 700; white-space: nowrap;
+  }
+  .update-pill.installed {
+    background: #223829; color: var(--green); border: 1px solid #355c40;
+  }
+  .update-pill.available {
+    background: #3f311d; color: var(--yellow); border: 1px solid #664e2a;
+  }
   .top-btn {
     background: #24283b; border: 1px solid var(--border); color: var(--text);
     padding: 3px 9px; border-radius: 4px; cursor: pointer; font-family: inherit; font-size: 12px;
@@ -209,6 +218,7 @@
       <div class="tab" data-tab="done">[3] Done <span id="cnt-done"></span></div>
     </div>
     <div class="meta">
+      <span id="update-notice"></span>
       <span id="picked-info"></span>
       <span class="machine-pill" id="machine-pill">machine: -</span>
       <button class="top-btn" id="btn-sync" type="button"><kbd>s</kbd> 刷新</button>
@@ -510,6 +520,16 @@ function render() {
   document.getElementById('cnt-audit').textContent = `(${auditAll.length})`;
   document.getElementById('cnt-done').textContent = `(${done.length})`;
   document.getElementById('machine-pill').textContent = `本机: ${state.payload.machine || '-'}`;
+
+  const updateEl = document.getElementById('update-notice');
+  const un = state.payload.update_notice;
+  if (un && un.kind === 'installed' && un.version) {
+    updateEl.innerHTML = `<span class="update-pill installed">✓ Update installed (${escapeHtml(un.version)}) · Restart to update</span>`;
+  } else if (un && un.kind === 'available' && un.version) {
+    updateEl.innerHTML = `<span class="update-pill available">↑ ${escapeHtml(un.version)} · wtl update</span>`;
+  } else {
+    updateEl.innerHTML = '';
+  }
 
   const pickedEl = document.getElementById('picked-info');
   pickedEl.innerHTML = state.picked.size
@@ -1145,11 +1165,30 @@ async function submitDeleteModal() {
   }
 }
 
+async function refreshUpdateNoticeOnly() {
+  if (!state.payload || (state.payload.update_notice && state.payload.update_notice.kind !== 'none')) {
+    return;
+  }
+  try {
+    const latest = await apiGet('/api/state');
+    if (latest && latest.update_notice && latest.update_notice.kind !== 'none') {
+      state.payload.update_notice = latest.update_notice;
+      render();
+    }
+  } catch (_) {
+    // Ignore background poll errors silently.
+  }
+}
+
 async function loadInitialState() {
   try {
     state.payload = await apiGet('/api/state');
     setToast('已连接本地台账，支持 lazygit 快捷键或鼠标直接操作', 'success');
     render();
+    if (!state.payload.update_notice || state.payload.update_notice.kind === 'none') {
+      setTimeout(refreshUpdateNoticeOnly, 4000);
+      setTimeout(refreshUpdateNoticeOnly, 12000);
+    }
   } catch (err) {
     setToast(`加载失败：${err.message}`, 'error');
   }

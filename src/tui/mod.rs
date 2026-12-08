@@ -8,6 +8,7 @@ pub mod ui;
 use std::io::{self, Stdout, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -23,6 +24,7 @@ use crate::git::{git_pull, git_push, remove_local_worktree, scan_root_worktrees}
 use crate::model::{load_ledger, now_iso, save_ledger};
 use crate::sync::{apply_sync, resolve_allowed_repos};
 use crate::tui::app::{App, AppEffect, ToastLevel};
+use crate::update::{spawn_background_update, UpdateNotice};
 
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
@@ -63,7 +65,12 @@ fn restore_terminal_raw() {
 }
 
 /// Launch the interactive full-screen TUI dashboard.
-pub fn run_tui(ledger_dir: &Path, workspace_root: &Path, current_machine: &str) -> Result<()> {
+pub fn run_tui(
+    ledger_dir: &Path,
+    workspace_root: &Path,
+    current_machine: &str,
+    config_path: &Path,
+) -> Result<()> {
     let data_path = ledger_dir.join("branches.json");
     let ledger = load_ledger(&data_path)?;
     let mut app = App::new(
@@ -72,6 +79,8 @@ pub fn run_tui(ledger_dir: &Path, workspace_root: &Path, current_machine: &str) 
         workspace_root.to_path_buf(),
         current_machine.to_string(),
     );
+    let update_handle = spawn_background_update(config_path.to_path_buf());
+    sync_update_notice(&mut app, &update_handle);
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -80,9 +89,23 @@ pub fn run_tui(ledger_dir: &Path, workspace_root: &Path, current_machine: &str) 
     }));
 
     let mut guard = TerminalGuard::enter()?;
-    let result = event_loop(&mut guard.terminal, &mut app, ledger_dir, workspace_root);
+    let result = event_loop(
+        &mut guard.terminal,
+        &mut app,
+        ledger_dir,
+        workspace_root,
+        &update_handle,
+    );
     drop(guard);
     result
+}
+
+fn sync_update_notice(app: &mut App, update_handle: &Arc<Mutex<UpdateNotice>>) {
+    if let Ok(guard) = update_handle.try_lock() {
+        if app.update_notice != *guard {
+            app.update_notice = guard.clone();
+        }
+    }
 }
 
 fn event_loop(
@@ -90,8 +113,10 @@ fn event_loop(
     app: &mut App,
     ledger_dir: &Path,
     workspace_root: &Path,
+    update_handle: &Arc<Mutex<UpdateNotice>>,
 ) -> Result<()> {
     loop {
+        sync_update_notice(app, update_handle);
         terminal.draw(|frame| ui::render(frame, app))?;
 
         if !event::poll(Duration::from_millis(120))? {

@@ -53,6 +53,8 @@ pub enum Command {
     Pull,
     /// 提交并推送 branches.json 与 BRANCHES.md
     Push,
+    /// 检查并自动升级到最新 GitHub Release 版本
+    Update(UpdateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -202,4 +204,11 @@ pub struct AuditArgs {
     /// 以结构化 JSON 输出
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// 仅检查是否有新版本，不下载安装
+    #[arg(long)]
+    pub check: bool,
 }

@@ -8,6 +8,8 @@
 
 `wt-ledger` 把工作区状态沉淀为一份结构化 JSON（`branches.json`，给脚本与 AI Agent 读写）和一份自动渲染的 Markdown 看板（`BRANCHES.md`，给人一眼扫读），并通过普通 Git 仓库在多台机器之间同步。
 
+![wtl dashboard preview](docs/images/dashboard.png)
+
 ## 核心特性
 
 - **零配置自动扫描**：一键扫描工作区下所有 Git 仓库与 linked worktree，自动提取最新非 merge 提交摘要、脏文件数、最后提交时间。
@@ -45,6 +47,12 @@ irm https://raw.githubusercontent.com/YangEhz/wt-ledger/main/install.ps1 | iex
 ```bash
 cargo install --git https://github.com/YangEhz/wt-ledger
 ```
+
+### 升级与自动更新
+
+- **一键手动升级**：运行 `wtl update` 会立即检查 GitHub Releases 最新版本，下载对应平台预编译包并严格校验 SHA-256 后安全原地替换当前二进制；加 `--check`（`wtl update --check`）仅探测版本号不安装。
+- **后台静默自动更新**：启动 `wtl`（TUI）或 `wtl web` 时，会按 24 小时节流缓存（存放在与 `config.json` 同目录的 `update_state.json`）在后台静默检查并自动下载校验安装；就绪后在顶栏显示 `✓ Update installed (vX.Y.Z) · Restart to update`（若二进制目录只读则回退提示 `↑ vX.Y.Z · wtl update`）。
+- **关闭自动更新**：设置环境变量 `WT_LEDGER_NO_AUTO_UPDATE=1`（或 `true`）即可禁用后台检查与自动更新。
 
 ## 快速上手
 
@@ -144,6 +152,7 @@ wtl push
 | `wtl audit [--stale-days 14] [--machine] [--include-main] [--json]` | 只读巡检残留与僵尸 worktree |
 | `wtl render` | 仅从 `branches.json` 重新生成 `BRANCHES.md` |
 | `wtl pull` / `wtl push` | 与台账远端 `origin` 同步 |
+| `wtl update [--check]` | 检查并一键升级到最新 GitHub Release（严格 SHA-256 校验） |
 
 全局参数：`--dir <PATH>`、`--config <PATH>`。
 
@@ -162,6 +171,7 @@ src/
 ├── render.rs  # 按分支聚合渲染 5 列 BRANCHES.md 与 <details> 折叠区
 ├── audit.rs   # list 过滤表格与只读 audit 巡检报告（Unicode 宽度对齐）
 ├── tui/       # 基于 ratatui + crossterm 的交互式全屏看板（mod / app 状态机 / ui 渲染）
+├── update.rs  # 零依赖跨平台自更新（GitHub Release 探测、SHA-256 校验、原子替换与 24h 节流）
 ├── web/       # 零依赖 127.0.0.1 本地 HTTP 服务与内嵌单文件网页看板（mod.rs / index.html）
 └── lib.rs     # 导出公共模块供集成测试使用
 tests/

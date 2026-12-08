@@ -24,6 +24,7 @@ use crate::git::{
 };
 use crate::model::{load_ledger, now_iso, save_ledger, DoneStatus, Ledger, Status};
 use crate::sync::{apply_sync, resolve_allowed_repos};
+use crate::update::{spawn_background_update, UpdateNotice};
 
 const INDEX_HTML: &str = include_str!("index.html");
 const TOKEN_PLACEHOLDER: &str = "__WTL_SESSION_TOKEN__";
@@ -43,6 +44,7 @@ struct WebContext {
     session_token: String,
     write_lock: Arc<Mutex<()>>,
     undo_stack: Mutex<Vec<(String, Ledger)>>,
+    update_notice: Arc<Mutex<UpdateNotice>>,
 }
 
 /// Bound local HTTP server ready to accept loopback requests.
@@ -96,6 +98,23 @@ impl WebServer {
         machine: &str,
         port: u16,
     ) -> Result<Self> {
+        Self::bind_with_update_notice(
+            ledger_dir,
+            workspace_root,
+            machine,
+            port,
+            Arc::new(Mutex::new(UpdateNotice::None)),
+        )
+    }
+
+    /// Bind an HTTP server with a shared background update notice handle.
+    pub fn bind_with_update_notice(
+        ledger_dir: &Path,
+        workspace_root: &Path,
+        machine: &str,
+        port: u16,
+        update_notice: Arc<Mutex<UpdateNotice>>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", port))
             .with_context(|| format!("无法绑定本地端口 127.0.0.1:{port}"))?;
         let addr = listener
@@ -108,6 +127,7 @@ impl WebServer {
             session_token: generate_session_token(),
             write_lock: Arc::new(Mutex::new(())),
             undo_stack: Mutex::new(Vec::new()),
+            update_notice,
         });
         Ok(Self {
             listener,
@@ -162,8 +182,16 @@ pub fn run_web(
     machine: &str,
     port: u16,
     no_open: bool,
+    config_path: &Path,
 ) -> Result<()> {
-    let server = WebServer::bind(ledger_dir, workspace_root, machine, port)?;
+    let update_notice = spawn_background_update(config_path.to_path_buf());
+    let server = WebServer::bind_with_update_notice(
+        ledger_dir,
+        workspace_root,
+        machine,
+        port,
+        update_notice,
+    )?;
     let url = server.url();
     println!("wtl web 已启动：{url}  (按 Ctrl+C 退出)");
     if !no_open {
@@ -497,6 +525,7 @@ struct StatePayload {
     ledger_dir: String,
     ledger: Ledger,
     audit: AuditReport,
+    update_notice: UpdateNotice,
 }
 
 #[derive(Debug, Serialize)]
@@ -553,12 +582,18 @@ fn build_state_payload(ctx: &WebContext) -> Result<StatePayload> {
     let audit = build_audit_report(&ledger, DEFAULT_AUDIT_STALE_DAYS, None, false, None)?;
     let ws_canon = canonicalize_clean(&ctx.workspace_root);
     let ld_canon = canonicalize_clean(&ctx.ledger_dir);
+    let update_notice = ctx
+        .update_notice
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     Ok(StatePayload {
         machine: ctx.machine.clone(),
         workspace_root: ws_canon.to_string_lossy().into_owned(),
         ledger_dir: ld_canon.to_string_lossy().into_owned(),
         ledger,
         audit,
+        update_notice,
     })
 }
 
