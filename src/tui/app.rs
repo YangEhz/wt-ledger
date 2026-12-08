@@ -2,7 +2,6 @@
 // OUTPUT: 无头可测的 TUI 状态机 App、视图模型、模态框状态与外部副作用指令 AppEffect。
 // POS: TUI 状态与业务逻辑层，完全解耦终端渲染，便于单元测试覆盖全部交互与安全守卫。
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -11,10 +10,9 @@ use ratatui::layout::Rect;
 
 use crate::audit::{build_audit_report, MachineSummary};
 use crate::git::{resolve_worktree_abs, validate_worktree_delete};
-use crate::model::{
-    now_iso, save_ledger, short_repo_name, version_sort_key, Entry, Ledger, MachineState, Status,
-};
+use crate::model::{now_iso, save_ledger, short_repo_name, Entry, Ledger, Status};
 use crate::update::UpdateNotice;
+use crate::viewmodel::{build_dashboard_viewmodel, BranchView, MachineView, RepoCardView};
 
 const DEFAULT_AUDIT_STALE_DAYS: i64 = 14;
 const MAX_UNDO_STEPS: usize = 20;
@@ -129,45 +127,20 @@ pub enum AppEffect {
 }
 
 /// Per-machine checkout metadata displayed inside a repository card.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MachineRow {
-    pub machine: String,
-    pub worktree: String,
-    pub head: String,
-    pub dirty: usize,
-    pub is_main_wt: bool,
-    pub last_commit_at: String,
-    pub last_seen_at: String,
-}
+pub type MachineRow = MachineView;
 
 /// Repository card shown in the right panel for the selected branch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepoCard {
-    pub entry_id: String,
-    pub repo: String,
-    pub short_repo: String,
-    pub branch: String,
-    pub status: Status,
-    pub release: String,
-    pub released_in: String,
-    pub mr: String,
-    pub summary: String,
-    pub auto_summary: String,
-    pub notes: String,
-    pub machines: Vec<MachineRow>,
-}
+pub type RepoCard = RepoCardView;
 
 /// Aggregated branch row shown in the left panel for Active / Done tabs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BranchRow {
-    pub branch: String,
-    pub release: String,
-    pub summary: String,
-    pub notes: String,
-    pub status: Status,
-    pub partial_merged: bool,
-    pub total_dirty: usize,
-    pub repos: Vec<RepoCard>,
+pub type BranchRow = BranchView;
+
+/// Actionable button inside a repository card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardAction {
+    CopyPath,
+    OpenMr,
+    DeleteWorktree,
 }
 
 /// Classification of an audit finding.
@@ -201,6 +174,7 @@ pub struct ClickRegions {
     pub right_panel: Rect,
     pub left_items: Vec<(Rect, usize)>,
     pub right_cards: Vec<(Rect, usize)>,
+    pub right_card_actions: Vec<(Rect, usize, CardAction)>,
 }
 
 /// Pure TUI application state machine.
@@ -281,9 +255,17 @@ impl App {
     /// Recompute Active, Done, and Audit views from `self.ledger` and `self.search_query`.
     pub fn rebuild_views(&mut self) {
         let query = self.search_query.trim().to_ascii_lowercase();
-        let (active, done) = build_branch_rows(&self.ledger, &query);
-        self.active_rows = active;
-        self.done_rows = done;
+        let vm = build_dashboard_viewmodel(&self.ledger, &self.current_machine);
+        self.active_rows = vm
+            .active
+            .into_iter()
+            .filter(|row| matches_branch_query(row, &query))
+            .collect();
+        self.done_rows = vm
+            .done
+            .into_iter()
+            .filter(|row| matches_branch_query(row, &query))
+            .collect();
 
         if let Ok(report) =
             build_audit_report(&self.ledger, DEFAULT_AUDIT_STALE_DAYS, None, false, None)
@@ -392,7 +374,7 @@ impl App {
         let row = mouse.row;
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.handle_left_click(col, row);
+                return self.handle_left_click(col, row);
             }
             MouseEventKind::ScrollUp => {
                 if rect_contains(self.click_regions.right_panel, col, row) && self.tab != Tab::Audit
@@ -417,12 +399,12 @@ impl App {
         None
     }
 
-    fn handle_left_click(&mut self, col: u16, row: u16) {
+    fn handle_left_click(&mut self, col: u16, row: u16) -> Option<AppEffect> {
         for &(rect, tab) in &self.click_regions.tabs {
             if rect_contains(rect, col, row) {
                 self.searching = false;
                 self.switch_tab(tab);
-                return;
+                return None;
             }
         }
         for &(rect, idx) in &self.click_regions.left_items {
@@ -434,7 +416,22 @@ impl App {
                     self.right_scroll = 0;
                 }
                 self.clamp_selections();
-                return;
+                return None;
+            }
+        }
+        for &(rect, idx, action) in &self.click_regions.right_card_actions {
+            if rect_contains(rect, col, row) {
+                self.focus = Focus::Right;
+                self.right_selected = idx;
+                self.clamp_selections();
+                return match action {
+                    CardAction::CopyPath => self.action_copy_worktree_path(),
+                    CardAction::OpenMr => self.action_open_mr(),
+                    CardAction::DeleteWorktree => {
+                        self.try_open_delete_modal();
+                        None
+                    }
+                };
             }
         }
         for &(rect, idx) in &self.click_regions.right_cards {
@@ -442,7 +439,7 @@ impl App {
                 self.focus = Focus::Right;
                 self.right_selected = idx;
                 self.clamp_selections();
-                return;
+                return None;
             }
         }
         if rect_contains(self.click_regions.left_panel, col, row) {
@@ -452,6 +449,7 @@ impl App {
             self.focus = Focus::Right;
             self.clamp_selections();
         }
+        None
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) {
@@ -1199,12 +1197,6 @@ fn pick_machine_for_card<'a>(card: &'a RepoCard, current_machine: &str) -> Optio
         .or_else(|| card.machines.first())
 }
 
-fn infer_is_main_wt(entry: &Entry, state: &MachineState) -> bool {
-    state
-        .is_main_wt
-        .unwrap_or_else(|| !entry.repo.is_empty() && state.worktree == entry.repo)
-}
-
 fn first_summary(items: &[&Entry]) -> String {
     for e in items {
         if !e.summary.trim().is_empty() {
@@ -1217,68 +1209,6 @@ fn first_summary(items: &[&Entry]) -> String {
         }
     }
     "-".to_string()
-}
-
-fn first_notes(items: &[&Entry]) -> String {
-    items
-        .iter()
-        .find_map(|e| {
-            let trimmed = e.notes.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
-        .unwrap_or_default()
-}
-
-fn closed_version(items: &[&Entry]) -> String {
-    let mut rels: Vec<&str> = items
-        .iter()
-        .map(|e| e.release.as_str())
-        .filter(|v| !v.is_empty() && *v != "main")
-        .collect();
-    if !rels.is_empty() {
-        rels.sort_by_key(|v| version_sort_key(v));
-        return rels.pop().unwrap_or_default().to_string();
-    }
-    let mut rel_ins: Vec<&str> = items
-        .iter()
-        .map(|e| e.released_in.as_str())
-        .filter(|v| !v.is_empty() && *v != "main")
-        .collect();
-    if !rel_ins.is_empty() {
-        rel_ins.sort_by_key(|v| version_sort_key(v));
-        return rel_ins.pop().unwrap_or_default().to_string();
-    }
-    String::new()
-}
-
-fn build_repo_card(entry: &Entry, aliases: &BTreeMap<String, String>) -> RepoCard {
-    let machines = entry
-        .machines
-        .iter()
-        .map(|(m_id, st)| MachineRow {
-            machine: m_id.clone(),
-            worktree: st.worktree.clone(),
-            head: st.head.clone(),
-            dirty: st.dirty,
-            is_main_wt: infer_is_main_wt(entry, st),
-            last_commit_at: st.last_commit_at.clone(),
-            last_seen_at: st.last_seen_at.clone(),
-        })
-        .collect();
-    RepoCard {
-        entry_id: entry.id.clone(),
-        repo: entry.repo.clone(),
-        short_repo: short_repo_name(&entry.repo, aliases).to_string(),
-        branch: entry.branch.clone(),
-        status: entry.status,
-        release: entry.release.clone(),
-        released_in: entry.released_in.clone(),
-        mr: entry.mr.clone(),
-        summary: entry.summary.clone(),
-        auto_summary: entry.auto_summary.clone(),
-        notes: entry.notes.clone(),
-        machines,
-    }
 }
 
 fn matches_branch_query(row: &BranchRow, query: &str) -> bool {
@@ -1301,102 +1231,6 @@ fn matches_branch_query(row: &BranchRow, query: &str) -> bool {
                 .iter()
                 .any(|m| m.machine.to_ascii_lowercase().contains(query))
     })
-}
-
-fn build_branch_rows(ledger: &Ledger, query: &str) -> (Vec<BranchRow>, Vec<BranchRow>) {
-    let mut by_branch: BTreeMap<String, Vec<&Entry>> = BTreeMap::new();
-    for entry in &ledger.entries {
-        by_branch
-            .entry(entry.branch.clone())
-            .or_default()
-            .push(entry);
-    }
-
-    let mut active = Vec::new();
-    let mut done = Vec::new();
-
-    for (branch, mut items) in by_branch {
-        items.sort_by(|a, b| a.repo.cmp(&b.repo));
-        let open_items: Vec<&Entry> = items
-            .iter()
-            .copied()
-            .filter(|e| e.status.is_open())
-            .collect();
-        let is_open_group = !open_items.is_empty();
-        let release = if is_open_group {
-            let mut rels: Vec<&str> = open_items
-                .iter()
-                .filter(|e| !e.release.is_empty())
-                .map(|e| e.release.as_str())
-                .collect();
-            rels.sort_by_key(|v| version_sort_key(v));
-            rels.into_iter().next().unwrap_or_default().to_string()
-        } else {
-            closed_version(&items)
-        };
-        let status = if is_open_group {
-            if open_items.iter().any(|e| e.status == Status::Ready) {
-                Status::Ready
-            } else {
-                Status::Active
-            }
-        } else if items.iter().all(|e| e.status == Status::Archived) {
-            Status::Archived
-        } else {
-            Status::Merged
-        };
-        let partial_merged = is_open_group && items.iter().any(|e| e.status == Status::Merged);
-        let total_dirty: usize = items
-            .iter()
-            .flat_map(|e| e.machines.values())
-            .map(|m| m.dirty)
-            .sum();
-        let repos: Vec<RepoCard> = items
-            .iter()
-            .map(|e| build_repo_card(e, &ledger.repo_aliases))
-            .collect();
-
-        let row = BranchRow {
-            branch,
-            release,
-            summary: first_summary(&items),
-            notes: first_notes(&items),
-            status,
-            partial_merged,
-            total_dirty,
-            repos,
-        };
-        if !matches_branch_query(&row, query) {
-            continue;
-        }
-        if is_open_group {
-            active.push(row);
-        } else {
-            done.push(row);
-        }
-    }
-
-    active.sort_by(|a, b| {
-        let a_has = if a.release.is_empty() { 1u8 } else { 0u8 };
-        let b_has = if b.release.is_empty() { 1u8 } else { 0u8 };
-        (a_has, version_sort_key(&a.release), &a.branch).cmp(&(
-            b_has,
-            version_sort_key(&b.release),
-            &b.branch,
-        ))
-    });
-
-    done.sort_by(|a, b| {
-        let a_has = if a.release.is_empty() { 1u8 } else { 0u8 };
-        let b_has = if b.release.is_empty() { 1u8 } else { 0u8 };
-        (a_has, Reverse(version_sort_key(&a.release)), &a.branch).cmp(&(
-            b_has,
-            Reverse(version_sort_key(&b.release)),
-            &b.branch,
-        ))
-    });
-
-    (active, done)
 }
 
 fn build_audit_rows(
@@ -1456,6 +1290,7 @@ fn build_audit_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::MachineState;
     use std::fs;
     use tempfile::TempDir;
 

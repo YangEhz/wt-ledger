@@ -890,7 +890,7 @@ fn test_cli_help_includes_ui_subcommand_and_version() {
     let ver = run_cli(&["--version"], tmp.path());
     assert!(ver.status.success());
     let ver_out = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_out.contains("0.4.1"), "unexpected version: {ver_out}");
+    assert!(ver_out.contains("0.4.2"), "unexpected version: {ver_out}");
 }
 
 fn http_request(
@@ -1001,13 +1001,31 @@ fn test_web_server_api_token_guard_mutations_and_safe_worktree_delete() {
         "HTML must contain injected session token"
     );
 
-    // 2. GET /api/state returns 200 valid JSON with machine, ledger, and audit.
+    // 2. GET /api/state returns 200 valid JSON with machine, ledger, audit, and viewmodel.
     let (status, body) = http_request(addr, "GET", "/api/state", None, None);
     assert_eq!(status, 200);
     let state_json: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(state_json["machine"], "m1");
     assert_eq!(state_json["ledger"]["entries"].as_array().unwrap().len(), 3);
     assert!(state_json["audit"]["summary_by_machine"]["m1"].is_object());
+    let vm_active = state_json["viewmodel"]["active"].as_array().unwrap();
+    assert_eq!(vm_active.len(), 3);
+    assert!(state_json["viewmodel"]["done"].is_array());
+    let clean_vm = vm_active
+        .iter()
+        .find(|b| b["branch"] == "feature/clean-wt")
+        .unwrap();
+    assert_eq!(clean_vm["section_title"], "开发中（未定版本）");
+    assert_eq!(clean_vm["repos"][0]["can_delete"], true);
+    let main_vm = vm_active
+        .iter()
+        .find(|b| b["branch"] == "feature/main-wt")
+        .unwrap();
+    assert_eq!(main_vm["repos"][0]["can_delete"], false);
+    assert_eq!(
+        main_vm["repos"][0]["delete_disabled_reason"],
+        "主仓禁止删除"
+    );
 
     // 3. POST /api/release without token or with wrong token returns 403.
     let rel_body = r#"{"branch":"feature/clean-wt","release":"2.3.0"}"#;

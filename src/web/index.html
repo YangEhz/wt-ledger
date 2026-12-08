@@ -218,7 +218,7 @@
 <div class="app">
   <div class="topbar">
     <div class="tabs">
-      <span class="brand">wtl v0.4.1</span>
+      <span class="brand">wtl v0.4.2</span>
       <div class="tab active" data-tab="active">[1] Active <span id="cnt-active"></span></div>
       <div class="tab" data-tab="audit">[2] Audit <span id="cnt-audit"></span></div>
       <div class="tab" data-tab="done">[3] Done <span id="cnt-done"></span></div>
@@ -370,58 +370,16 @@ async function apiPost(path, body = {}) {
 
 function setBusy(v) {
   state.busy = v;
-  document.getElementById('btn-reload').disabled = v;
   document.getElementById('btn-sync').disabled = v;
   document.getElementById('btn-pull-push').disabled = v;
 }
 
-function groupBranches() {
-  const entries = state.payload?.ledger?.entries || [];
-  const byBranch = new Map();
-  for (const e of entries) {
-    if (!byBranch.has(e.branch)) byBranch.set(e.branch, []);
-    byBranch.get(e.branch).push(e);
-  }
-  const active = [];
-  const done = [];
-  for (const [branch, list] of byBranch.entries()) {
-    list.sort((a, b) => a.repo.localeCompare(b.repo));
-    const anyOpen = list.some(e => e.status === 'active' || e.status === 'ready');
-    const anyReady = list.some(e => e.status === 'ready');
-    const anyMerged = list.some(e => e.status === 'merged');
-    const releases = [...new Set(list.map(e => e.release).filter(Boolean))];
-    const summary =
-      (list.find(e => e.summary)?.summary) ||
-      (list.find(e => e.auto_summary)?.auto_summary) ||
-      '-';
-    const notes = (list.find(e => (e.notes || '').trim())?.notes || '').trim();
-    const repos = [...new Set(list.map(e => shortRepo(e.repo)))].sort();
-    const machines = [...new Set(list.flatMap(e => Object.keys(e.machines || {})))].sort();
-    const dirty = list.reduce(
-      (acc, e) => acc + Object.values(e.machines || {}).reduce((s, m) => s + (m.dirty || 0), 0),
-      0
-    );
-    const mrs = [...new Set(list.map(e => safeUrl(e.mr)).filter(Boolean))];
-    const g = {
-      branch,
-      entries: list,
-      anyOpen,
-      anyReady,
-      anyMerged,
-      release: releases[0] || '',
-      summary,
-      notes,
-      repos,
-      machines,
-      dirty,
-      mrs,
-    };
-    if (anyOpen) active.push(g);
-    else done.push(g);
-  }
-  active.sort((a, b) => (b.release ? 1 : 0) - (a.release ? 1 : 0) || a.branch.localeCompare(b.branch));
-  done.sort((a, b) => (b.release || '').localeCompare(a.release || '') || a.branch.localeCompare(b.branch));
-  return { active, done };
+function getViewModel() {
+  const vm = state.payload?.viewmodel;
+  return {
+    active: Array.isArray(vm?.active) ? vm.active : [],
+    done: Array.isArray(vm?.done) ? vm.done : [],
+  };
 }
 
 function getAuditRows() {
@@ -473,16 +431,20 @@ function currentItems() {
       r.machine.toLowerCase().includes(q)
     );
   }
-  const { active, done } = groupBranches();
+  const { active, done } = getViewModel();
   const source = state.tab === 'active' ? active : done;
   return source.filter(g =>
     !q ||
     g.branch.toLowerCase().includes(q) ||
     g.summary.toLowerCase().includes(q) ||
     g.notes.toLowerCase().includes(q) ||
-    g.entries.some(e => (e.notes || '').toLowerCase().includes(q)) ||
-    g.repos.join(',').toLowerCase().includes(q) ||
-    g.entries.some(e => e.repo.toLowerCase().includes(q)) ||
+    g.repos.some(r =>
+      (r.notes || '').toLowerCase().includes(q) ||
+      r.repo.toLowerCase().includes(q) ||
+      r.short_repo.toLowerCase().includes(q)
+    ) ||
+    g.repos_short.join(',').toLowerCase().includes(q) ||
+    g.machines.join(',').toLowerCase().includes(q) ||
     g.release.toLowerCase().includes(q)
   );
 }
@@ -494,23 +456,22 @@ function currentSelectedBranch() {
 
 function currentRightEntries() {
   const b = currentSelectedBranch();
-  return b ? b.entries : [];
+  return b ? b.repos : [];
 }
 
-function pickPrimaryWorktree(entry) {
+function pickPrimaryWorktree(card) {
   const curMachine = state.payload?.machine || '';
-  const entries = Object.entries(entry.machines || {});
-  if (!entries.length) return null;
-  const local = entries.find(([m]) => m === curMachine);
-  const [machine, info] = local || entries[0];
-  const isMain = info.is_main_wt === true || (entry.repo && info.worktree === entry.repo);
+  const list = Array.isArray(card.machines) ? card.machines : [];
+  const nonEmpty = list.filter(m => (m.worktree || '').trim());
+  if (!nonEmpty.length) return null;
+  const chosen = nonEmpty.find(m => m.machine === curMachine) || nonEmpty[0];
   return {
-    repo: entry.repo,
-    branch: entry.branch,
-    machine,
-    worktree: info.worktree || '',
-    dirty: info.dirty || 0,
-    is_main_wt: Boolean(isMain),
+    repo: card.repo,
+    branch: card.branch,
+    machine: chosen.machine,
+    worktree: chosen.worktree || '',
+    dirty: chosen.dirty || 0,
+    is_main_wt: Boolean(chosen.is_main_wt),
   };
 }
 
@@ -524,7 +485,7 @@ function deleteGuardReason(target) {
 
 function render() {
   if (!state.payload) return;
-  const { active, done } = groupBranches();
+  const { active, done } = getViewModel();
   const auditAll = getAuditRows();
 
   document.getElementById('cnt-active').textContent = `(${active.length})`;
@@ -600,22 +561,20 @@ function render() {
         </div>
       `;
     } else {
-      const grp = state.tab === 'active'
-        ? (it.release ? `待发版 · ${it.release}` : '开发中（未定版本）')
-        : (it.release ? `已发版 · ${it.release}` : '已合入主干 / 已归档');
+      const grp = it.section_title;
       if (grp !== lastGroup) {
         html += `<div class="group-hdr">${escapeHtml(grp)}</div>`;
         lastGroup = grp;
       }
       const picked = state.picked.has(it.branch);
-      const statusBadge = it.anyReady
+      const statusBadge = it.any_ready
         ? '<span class="badge b-ready">✓ ready</span>'
-        : (it.anyOpen
+        : (it.any_open
             ? '<span class="badge b-active">active</span>'
-            : (it.anyMerged
+            : (it.status === 'merged'
                 ? '<span class="badge b-merged">merged</span>'
                 : '<span class="badge b-archived">archived</span>'));
-      const dirtyBadge = it.dirty ? `<span class="badge b-dirty">dirty:${it.dirty}</span>` : '';
+      const dirtyBadge = it.dirty_total ? `<span class="badge b-dirty">dirty:${it.dirty_total}</span>` : '';
       const relBadge = it.release ? `<span class="badge b-rel">${escapeHtml(it.release)}</span>` : '';
       const pickMark = picked ? '<span class="badge b-pick">[✓发版]</span> ' : '';
       const noteLine = it.notes
@@ -631,9 +590,9 @@ function render() {
           </div>
           ${noteLine}
           <div class="item-sub">
-            <span>${escapeHtml(it.repos.join(', '))}</span>
+            <span>${escapeHtml(it.repos_short.join(', '))}</span>
             ${it.machines.length ? `<span>[${escapeHtml(it.machines.join(', '))}]</span>` : ''}
-            ${it.mrs.length ? `<span style="color:var(--border-active)">${it.mrs.length} MR</span>` : ''}
+            ${it.mr_count ? `<span style="color:var(--border-active)">${it.mr_count} MR</span>` : ''}
           </div>
         </div>
       `;
@@ -713,43 +672,40 @@ function renderDetail(it) {
     ? `<span class="badge b-rel">目标版本 ${escapeHtml(it.release)}</span>`
     : '<span style="color:var(--muted);font-size:12px">按 v 设定目标版本</span>';
 
-  const cardsHtml = it.entries.map((e, cardIdx) => {
+  const cardsHtml = it.repos.map((c, cardIdx) => {
     const isCardSelected = state.focus === 'right' && cardIdx === state.rightIdx;
-    const ms = Object.entries(e.machines || {});
+    const ms = Array.isArray(c.machines) ? c.machines : [];
     const wtHtml = ms.length
-      ? ms.map(([m, info]) => {
-          const isMain = info.is_main_wt === true || (e.repo && info.worktree === e.repo);
-          const mainBadge = isMain ? ' <span class="badge b-main">主仓</span>' : '';
+      ? ms.map(info => {
+          const mainBadge = info.is_main_wt ? ' <span class="badge b-main">主仓</span>' : '';
           const dirtyPart = info.dirty
             ? `, <span style="color:var(--yellow)">dirty:${info.dirty}</span>`
             : ', <span style="color:var(--green)">clean</span>';
-          return `<div class="wt-path"><b>${escapeHtml(m)}</b>: ${escapeHtml(info.worktree)} (${escapeHtml(info.head || '-')}${dirtyPart})${mainBadge}</div>`;
+          return `<div class="wt-path"><b>${escapeHtml(info.machine)}</b>: ${escapeHtml(info.worktree)} (${escapeHtml(info.head || '-')}${dirtyPart})${mainBadge}</div>`;
         }).join('')
       : '<div class="wt-path">当前无本地 worktree</div>';
 
-    const validMr = safeUrl(e.mr);
+    const validMr = c.can_open_mr ? safeUrl(c.mr) : '';
     const mrHtml = validMr
       ? `<div class="wt-path">MR: <a href="${escapeHtml(validMr)}" target="_blank" rel="noopener noreferrer">${escapeHtml(validMr)}</a></div>`
       : '';
-    const notesHtml = e.notes
-      ? `<div class="wt-path">备注: ${escapeHtml(e.notes)}</div>`
+    const notesHtml = c.notes
+      ? `<div class="wt-path">备注: ${escapeHtml(c.notes)}</div>`
       : '';
 
-    const primary = pickPrimaryWorktree(e);
-    const delReason = deleteGuardReason(primary);
-    const statusCls = `b-${['active', 'ready', 'merged', 'archived'].includes(e.status) ? e.status : 'active'}`;
+    const statusCls = `b-${['active', 'ready', 'merged', 'archived'].includes(c.status) ? c.status : 'active'}`;
 
     return `
       <div class="repo-card${isCardSelected ? ' selected' : ''}" data-card-idx="${cardIdx}">
         <div class="repo-row">
-          <span class="repo-name">${isCardSelected ? '▸ ' : ''}${escapeHtml(shortRepo(e.repo))} <span style="color:var(--muted);font-weight:400">(${escapeHtml(e.repo)})</span></span>
-          <span class="badge ${statusCls}">${escapeHtml(e.status)}${e.released_in ? ` · ${escapeHtml(e.released_in)}` : ''}</span>
+          <span class="repo-name">${isCardSelected ? '▸ ' : ''}${escapeHtml(c.short_repo)} <span style="color:var(--muted);font-weight:400">(${escapeHtml(c.repo)})</span></span>
+          <span class="badge ${statusCls}">${escapeHtml(c.status)}${c.released_in ? ` · ${escapeHtml(c.released_in)}` : ''}</span>
         </div>
         ${wtHtml}${mrHtml}${notesHtml}
         <div class="card-actions">
-          <button class="act-btn" type="button" data-card-action="copy-path" data-card-idx="${cardIdx}" ${primary ? '' : 'disabled title="无本地 worktree 路径"'}>复制路径 (y)</button>
-          <button class="act-btn" type="button" data-card-action="open-mr" data-card-idx="${cardIdx}" ${validMr ? '' : 'disabled title="未配置有效的 http/https MR 链接"'}>打开 MR (o)</button>
-          <button class="act-btn danger" type="button" data-card-action="delete" data-card-idx="${cardIdx}" ${delReason ? `disabled title="${escapeHtml(delReason)}"` : ''}>删除 worktree (x)</button>
+          <button class="act-btn" type="button" data-card-action="copy-path" data-card-idx="${cardIdx}" ${c.can_copy_path ? '' : 'disabled title="无本地 worktree 路径"'}>复制路径 (y)</button>
+          <button class="act-btn" type="button" data-card-action="open-mr" data-card-idx="${cardIdx}" ${c.can_open_mr ? '' : 'disabled title="未配置有效的 http/https MR 链接"'}>打开 MR (o)</button>
+          <button class="act-btn danger" type="button" data-card-action="delete" data-card-idx="${cardIdx}" ${c.can_delete ? '' : `disabled title="${escapeHtml(c.delete_disabled_reason || '不可删除')}"`}>删除 worktree (x)</button>
         </div>
       </div>
     `;
@@ -759,12 +715,12 @@ function renderDetail(it) {
     <div class="kv">
       <div class="k">备注</div><div class="v">${it.notes ? `<span style="color:#73daca;font-weight:700">${escapeHtml(it.notes)}</span>` : '<span style="color:var(--muted)">未填（按 n 添加）</span>'}</div>
       <div class="k">摘要</div><div class="v">${escapeHtml(it.summary)}</div>
-      <div class="k">涉及仓</div><div class="v">${escapeHtml(it.repos.join(', '))}</div>
+      <div class="k">涉及仓</div><div class="v">${escapeHtml(it.repos_short.join(', '))}</div>
       <div class="k">所在机器</div><div class="v">${escapeHtml(it.machines.join(', ') || '-')}</div>
       <div class="k">目标版本</div><div class="v">${it.release ? escapeHtml(it.release) : '<span style="color:var(--muted)">未定（按 v 设置）</span>'}</div>
     </div>
     <div class="sec-title">
-      <span>涉及仓与 Worktree (${it.entries.length})</span>
+      <span>涉及仓与 Worktree (${it.repos.length})</span>
       <span class="sec-hint">点击卡片或按 l 聚焦右栏</span>
     </div>
     ${cardsHtml}
@@ -858,14 +814,14 @@ async function copyText(text, successMsg) {
 }
 
 function copyReleaseList() {
-  const { active, done } = groupBranches();
+  const { active, done } = getViewModel();
   const all = [...active, ...done];
   const picked = all.filter(g => state.picked.has(g.branch));
   if (!picked.length) {
     setToast('先按 Space 勾选要发版的分支，再按 c 复制清单', 'warn');
     return;
   }
-  const text = picked.map(g => `- ${g.branch} [${g.repos.join('/')}]：${g.summary}`).join('\n');
+  const text = picked.map(g => `- ${g.branch} [${g.repos_short.join('/')}]：${g.summary}`).join('\n');
   copyText(text, `已复制 ${picked.length} 条发版清单到剪贴板`);
 }
 
@@ -883,11 +839,11 @@ function copyWorktreePath(cardIdx = null) {
   const b = currentSelectedBranch();
   if (!b) return;
   const idx = cardIdx !== null ? cardIdx : (state.focus === 'right' ? state.rightIdx : 0);
-  const entry = b.entries[idx] || b.entries[0];
-  let primary = entry ? pickPrimaryWorktree(entry) : null;
+  const card = b.repos[idx] || b.repos[0];
+  let primary = card ? pickPrimaryWorktree(card) : null;
   if (!primary && cardIdx === null && state.focus === 'left') {
-    for (const e of b.entries) {
-      primary = pickPrimaryWorktree(e);
+    for (const c of b.repos) {
+      primary = pickPrimaryWorktree(c);
       if (primary) break;
     }
   }
@@ -906,10 +862,11 @@ function openMrLink(cardIdx = null) {
   let url = '';
   if (cardIdx !== null || state.focus === 'right') {
     const idx = cardIdx !== null ? cardIdx : state.rightIdx;
-    const entry = b.entries[idx];
-    url = entry ? safeUrl(entry.mr) : '';
+    const card = b.repos[idx];
+    url = (card && card.can_open_mr) ? safeUrl(card.mr) : '';
   } else {
-    url = b.mrs[0] || '';
+    const cardWithMr = b.repos.find(c => c.can_open_mr);
+    url = cardWithMr ? safeUrl(cardWithMr.mr) : '';
   }
   if (!url) {
     setToast('未配置有效的 http/https MR 链接', 'warn');
@@ -1153,11 +1110,15 @@ function triggerDelete(cardIdx = null) {
     setToast('请先按 l 切到右栏选中仓卡片（或点击卡片删除按钮）再删除 worktree', 'warn');
     return;
   }
-  const entries = currentRightEntries();
+  const cards = currentRightEntries();
   const idx = cardIdx !== null ? cardIdx : state.rightIdx;
-  const entry = entries[idx];
-  if (!entry) return;
-  openDeleteModalForTarget(pickPrimaryWorktree(entry));
+  const card = cards[idx];
+  if (!card) return;
+  if (!card.can_delete) {
+    setToast(card.delete_disabled_reason || '当前不可删除 worktree', 'warn');
+    return;
+  }
+  openDeleteModalForTarget(pickPrimaryWorktree(card));
 }
 
 function isDeleteConfirmValid(target, value) {

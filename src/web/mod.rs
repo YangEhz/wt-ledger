@@ -25,6 +25,7 @@ use crate::git::{
 use crate::model::{load_ledger, now_iso, save_ledger, DoneStatus, Ledger, Status};
 use crate::sync::{apply_sync, resolve_allowed_repos};
 use crate::update::{spawn_background_update, UpdateNotice};
+use crate::viewmodel::{build_dashboard_viewmodel, DashboardViewModel};
 
 const INDEX_HTML: &str = include_str!("index.html");
 const TOKEN_PLACEHOLDER: &str = "__WTL_SESSION_TOKEN__";
@@ -526,6 +527,7 @@ struct StatePayload {
     ledger_dir: String,
     ledger: Ledger,
     audit: AuditReport,
+    viewmodel: DashboardViewModel,
     update_notice: UpdateNotice,
 }
 
@@ -587,6 +589,7 @@ fn data_path(ctx: &WebContext) -> PathBuf {
 fn build_state_payload(ctx: &WebContext) -> Result<StatePayload> {
     let ledger = load_ledger(&data_path(ctx))?;
     let audit = build_audit_report(&ledger, DEFAULT_AUDIT_STALE_DAYS, None, false, None)?;
+    let viewmodel = build_dashboard_viewmodel(&ledger, &ctx.machine);
     let ws_canon = canonicalize_clean(&ctx.workspace_root);
     let ld_canon = canonicalize_clean(&ctx.ledger_dir);
     let update_notice = ctx
@@ -600,6 +603,7 @@ fn build_state_payload(ctx: &WebContext) -> Result<StatePayload> {
         ledger_dir: ld_canon.to_string_lossy().into_owned(),
         ledger,
         audit,
+        viewmodel,
         update_notice,
     })
 }

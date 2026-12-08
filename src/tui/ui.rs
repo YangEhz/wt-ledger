@@ -2,8 +2,6 @@
 // OUTPUT: Tokyo Night 风格圆角卡片 Ratatui 界面渲染，并精确回填可点击区域 ClickRegions。
 // POS: TUI 视图渲染层，纯展示无副作用，对齐 Web 原型的排版、分组、胶囊标签与键帽底栏。
 
-use std::collections::BTreeSet;
-
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -14,7 +12,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::git::resolve_worktree_abs;
 use crate::model::Status;
 use crate::tui::app::{
-    App, AuditKind, AuditRow, BranchRow, ClickRegions, Focus, Modal, RepoCard, Tab, ToastLevel,
+    App, AuditKind, AuditRow, BranchRow, CardAction, ClickRegions, Focus, Modal, RepoCard, Tab,
+    ToastLevel,
 };
 use crate::update::UpdateNotice;
 
@@ -49,6 +48,7 @@ const BG_BADGE_DANGER: Color = Color::Rgb(66, 33, 43); // #42212b
 const BG_BADGE_RELEASE: Color = Color::Rgb(59, 35, 56); // #3b2338
 const BG_BADGE_PICK: Color = Color::Rgb(30, 59, 58); // #1e3b3a
 const BG_BADGE_MAIN: Color = Color::Rgb(38, 43, 64); // #262b40
+const BG_BTN_DANGER: Color = Color::Rgb(59, 32, 41); // #3b2029
 
 enum ListSlot {
     GroupHeader(String),
@@ -390,7 +390,7 @@ fn render_branch_list(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
 
-    let slots = build_branch_slots(&rows, app.tab);
+    let slots = build_branch_slots(&rows);
     let heights: Vec<u16> = slots
         .iter()
         .map(|s| match s {
@@ -448,30 +448,14 @@ fn render_branch_list(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 }
 
-fn build_branch_slots(rows: &[BranchRow], tab: Tab) -> Vec<ListSlot> {
+fn build_branch_slots(rows: &[BranchRow]) -> Vec<ListSlot> {
     let mut slots = Vec::with_capacity(rows.len() + 4);
-    let mut last_group: Option<String> = None;
+    let mut last_group: Option<&str> = None;
 
     for (idx, row) in rows.iter().enumerate() {
-        let grp = match tab {
-            Tab::Active => {
-                if row.release.is_empty() {
-                    "开发中（未定版本）".to_string()
-                } else {
-                    format!("待发版 · {}", row.release)
-                }
-            }
-            Tab::Done => {
-                if row.release.is_empty() {
-                    "已合入主干 / 已归档".to_string()
-                } else {
-                    format!("已发版 · {}", row.release)
-                }
-            }
-            Tab::Audit => String::new(),
-        };
-        if last_group.as_deref() != Some(grp.as_str()) {
-            slots.push(ListSlot::GroupHeader(grp.clone()));
+        let grp = row.section_title.as_str();
+        if last_group != Some(grp) {
+            slots.push(ListSlot::GroupHeader(grp.to_string()));
             last_group = Some(grp);
         }
         slots.push(ListSlot::BranchItem(idx));
@@ -527,10 +511,10 @@ fn render_branch_item(
         badges.push(Span::styled(" ", Style::default().bg(bg)));
     }
     badges.push(status_pill(row.status, None));
-    if row.total_dirty > 0 {
+    if row.dirty_total > 0 {
         badges.push(Span::styled(" ", Style::default().bg(bg)));
         badges.push(pill_span(
-            format!(" dirty:{} ", row.total_dirty),
+            format!(" dirty:{} ", row.dirty_total),
             COLOR_YELLOW,
             BG_BADGE_DIRTY,
         ));
@@ -601,9 +585,9 @@ fn render_branch_item(
     pad_line_to_width(&mut line2, width, bg);
 
     // Line 3: indented repos + machines + MR count
-    let repos_str = collect_unique_repos(row).join(", ");
-    let machines = collect_unique_machines(row);
-    let mr_count = row.repos.iter().filter(|c| !c.mr.trim().is_empty()).count();
+    let repos_str = row.repos_short.join(", ");
+    let machines = &row.machines;
+    let mr_count = row.mr_count;
 
     let mut line3 = item_indent_prefix(selected, bg);
 
@@ -753,12 +737,11 @@ fn render_branch_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         ])
         .split(Rect::new(pad_x, content_y, pad_w, content_h));
 
-    let repos_joined = collect_unique_repos(&branch_row).join(", ");
-    let machines_vec = collect_unique_machines(&branch_row);
-    let machines_joined = if machines_vec.is_empty() {
+    let repos_joined = branch_row.repos_short.join(", ");
+    let machines_joined = if branch_row.machines.is_empty() {
         "-".to_string()
     } else {
-        machines_vec.join(", ")
+        branch_row.machines.join(", ")
     };
     let val_w = pad_w.saturating_sub(10) as usize;
     let notes_span = if branch_row.notes.trim().is_empty() {
@@ -902,8 +885,8 @@ fn render_right_title_bar(
 fn repo_card_height(card: &RepoCard) -> u16 {
     let machine_lines = card.machines.len().clamp(1, 2) as u16;
     let mr_line = u16::from(!card.mr.trim().is_empty());
-    // 2 borders + 1 header row + machine rows + optional MR row
-    2 + 1 + machine_lines + mr_line
+    // 2 borders + 1 header row + machine rows + optional MR row + 1 action button row
+    2 + 1 + machine_lines + mr_line + 1
 }
 
 fn render_repo_cards(
@@ -938,19 +921,31 @@ fn render_repo_cards(
         let h = desired_h.min(avail);
         let rect = Rect::new(area.x, y, area.width, h);
         let selected = idx == app.right_selected;
-        render_single_repo_card(frame, card, &app.current_machine, rect, selected, focused);
+        render_single_repo_card(
+            frame,
+            card,
+            idx,
+            &app.current_machine,
+            rect,
+            selected,
+            focused,
+            &mut app.click_regions.right_card_actions,
+        );
         app.click_regions.right_cards.push((rect, idx));
         y = y.saturating_add(h);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_single_repo_card(
     frame: &mut Frame<'_>,
     card: &RepoCard,
+    card_idx: usize,
     current_machine: &str,
     rect: Rect,
     selected: bool,
     focused: bool,
+    card_actions: &mut Vec<(Rect, usize, CardAction)>,
 ) {
     let active_card = selected && focused;
     let border_color = if active_card {
@@ -1076,6 +1071,60 @@ fn render_single_repo_card(
             Span::styled(mr_fit, Style::default().fg(BORDER_FOCUS).bg(bg)),
         ]));
     }
+
+    // Bottom action button row: 复制路径 (y) | 打开 MR (o) | 删除 worktree (x)
+    let action_row_idx = lines.len() as u16;
+    let mut action_spans: Vec<Span<'static>> = vec![Span::styled(" ", Style::default().bg(bg))];
+    let mut bx = inner.x.saturating_add(1);
+    let inner_right = inner.x.saturating_add(inner.width);
+    let buttons = [
+        (
+            " 复制路径 (y) ",
+            CardAction::CopyPath,
+            card.can_copy_path,
+            FG_PRIMARY,
+            BG_KEYCAP,
+        ),
+        (
+            " 打开 MR (o) ",
+            CardAction::OpenMr,
+            card.can_open_mr,
+            FG_PRIMARY,
+            BG_KEYCAP,
+        ),
+        (
+            " 删除 worktree (x) ",
+            CardAction::DeleteWorktree,
+            card.can_delete,
+            COLOR_RED,
+            BG_BTN_DANGER,
+        ),
+    ];
+    for (i, (label, action, enabled, fg, btn_bg)) in buttons.iter().enumerate() {
+        let bw = display_width(label) as u16;
+        if bx.saturating_add(bw) > inner_right {
+            break;
+        }
+        let style = if *enabled {
+            Style::default().fg(*fg).bg(*btn_bg)
+        } else {
+            Style::default().fg(FG_MUTED).bg(bg)
+        };
+        action_spans.push(Span::styled(*label, style));
+        if action_row_idx < inner.height {
+            card_actions.push((
+                Rect::new(bx, inner.y.saturating_add(action_row_idx), bw, 1),
+                card_idx,
+                *action,
+            ));
+        }
+        bx = bx.saturating_add(bw);
+        if i + 1 < buttons.len() && bx < inner_right {
+            action_spans.push(Span::styled(" ", Style::default().bg(bg)));
+            bx = bx.saturating_add(1);
+        }
+    }
+    lines.push(Line::from(action_spans));
 
     frame.render_widget(Paragraph::new(lines).style(Style::default().bg(bg)), inner);
 }
@@ -1830,20 +1879,6 @@ fn split_left_right_line(
     Line::from(out)
 }
 
-fn collect_unique_repos(row: &BranchRow) -> Vec<String> {
-    let set: BTreeSet<&str> = row.repos.iter().map(|r| r.short_repo.as_str()).collect();
-    set.into_iter().map(str::to_string).collect()
-}
-
-fn collect_unique_machines(row: &BranchRow) -> Vec<String> {
-    let set: BTreeSet<&str> = row
-        .repos
-        .iter()
-        .flat_map(|r| r.machines.iter().map(|m| m.machine.as_str()))
-        .collect();
-    set.into_iter().map(str::to_string).collect()
-}
-
 fn adjust_variable_scroll(
     scroll: usize,
     target_top: usize,
@@ -2091,5 +2126,60 @@ mod tests {
         });
         let modal_text = buffer_to_text(&mut terminal, &mut app);
         assert!(modal_text.contains("编辑分支备注"));
+    }
+
+    #[test]
+    fn repo_card_renders_clickable_action_buttons() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        use crate::tui::app::AppEffect;
+
+        let mut app = demo_app();
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let rendered = buffer_to_text(&mut terminal, &mut app);
+        assert!(rendered.contains("复制路径 (y)"));
+        assert!(rendered.contains("打开 MR (o)"));
+        assert!(rendered.contains("删除 worktree (x)"));
+        assert_eq!(app.click_regions.right_card_actions.len(), 6);
+
+        // Click "打开 MR (o)" on first card (`service_api`, which has MR URL).
+        let (mr_rect, _, _) = app
+            .click_regions
+            .right_card_actions
+            .iter()
+            .copied()
+            .find(|&(_, idx, act)| idx == 0 && act == CardAction::OpenMr)
+            .unwrap();
+        let eff = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: mr_rect.x + 1,
+            row: mr_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            eff,
+            Some(AppEffect::OpenUrl("https://example.com/mr/1".to_string()))
+        );
+        assert_eq!(app.focus, Focus::Right);
+        assert_eq!(app.right_selected, 0);
+
+        // Click "复制路径 (y)" on second card (`web_client`).
+        let (copy_rect, _, _) = app
+            .click_regions
+            .right_card_actions
+            .iter()
+            .copied()
+            .find(|&(_, idx, act)| idx == 1 && act == CardAction::CopyPath)
+            .unwrap();
+        let copy_eff = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: copy_rect.x + 1,
+            row: copy_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(copy_eff, Some(AppEffect::CopyToClipboard { .. })));
+        assert_eq!(app.right_selected, 1);
     }
 }
