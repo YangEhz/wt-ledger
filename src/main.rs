@@ -13,7 +13,9 @@ use clap::Parser;
 use wt_ledger::audit::{
     build_audit_report, filter_entries, format_audit_report, format_cli_table, ListFilter,
 };
-use wt_ledger::cli::{AuditArgs, Cli, Command, DoneArgs, InitArgs, ListArgs, SetArgs, SyncArgs};
+use wt_ledger::cli::{
+    AuditArgs, Cli, Command, DoneArgs, InitArgs, ListArgs, SetArgs, SyncArgs, WebArgs,
+};
 use wt_ledger::config::{
     load_config, resolve_ledger_dir, resolve_machine, resolve_workspace_root, save_config,
     AppConfig,
@@ -23,6 +25,7 @@ use wt_ledger::model::{load_ledger, now_iso, save_ledger, Ledger};
 use wt_ledger::render::render_markdown;
 use wt_ledger::sync::{apply_done, apply_set, apply_sync, resolve_allowed_repos, SetParams};
 use wt_ledger::tui::run_tui;
+use wt_ledger::web::run_web;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -42,6 +45,7 @@ fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         None | Some(Command::Ui) => cmd_ui(&ledger_dir, &cfg, &cwd),
+        Some(Command::Web(args)) => cmd_web(&args, &ledger_dir, &cfg, &cwd),
         Some(Command::Init(args)) => cmd_init(&args, &ledger_dir, cli.config.as_deref(), &cfg),
         Some(Command::Sync(args)) => cmd_sync(&args, &ledger_dir, &cfg, &cwd),
         Some(Command::Set(args)) => cmd_set(&args, &ledger_dir, &cfg, &cwd),
@@ -58,6 +62,12 @@ fn cmd_ui(ledger_dir: &Path, cfg: &AppConfig, cwd: &Path) -> Result<()> {
     let root = resolve_workspace_root(None, cfg, ledger_dir, cwd);
     let machine = resolve_machine(None, cfg);
     run_tui(ledger_dir, &root, &machine)
+}
+
+fn cmd_web(args: &WebArgs, ledger_dir: &Path, cfg: &AppConfig, cwd: &Path) -> Result<()> {
+    let root = resolve_workspace_root(None, cfg, ledger_dir, cwd);
+    let machine = resolve_machine(None, cfg);
+    run_web(ledger_dir, &root, &machine, args.port, args.no_open)
 }
 
 fn cmd_init(

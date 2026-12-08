@@ -1,0 +1,1263 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>wtl — Git Branch & Worktree Ledger</title>
+<style>
+  :root {
+    --bg: #14161f;
+    --panel: #1a1d2a;
+    --card: #161925;
+    --border: #333952;
+    --border-active: #7aa2f7;
+    --text: #c0caf5;
+    --muted: #6c7699;
+    --cyan: #7dcfff;
+    --green: #9ece6a;
+    --yellow: #e0af68;
+    --red: #f7768e;
+    --purple: #bb9af7;
+    --sel: #28304d;
+    --sel-card: #212740;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace;
+    font-size: 13px; line-height: 1.45; overflow: hidden;
+  }
+  .app { display: flex; flex-direction: column; height: 100vh; padding: 10px; gap: 8px; }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--panel); border: 1px solid var(--border); padding: 6px 12px; border-radius: 6px;
+    flex-wrap: wrap;
+  }
+  .tabs { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .brand { color: var(--cyan); font-weight: 700; margin-right: 8px; letter-spacing: 0.3px; }
+  .tab {
+    padding: 4px 10px; border-radius: 4px; cursor: pointer; color: var(--muted);
+    border: 1px solid transparent; user-select: none; transition: all 0.12s ease;
+  }
+  .tab.active { color: #14161f; background: var(--border-active); font-weight: 700; }
+  .tab:hover:not(.active) { border-color: var(--border); color: var(--text); }
+  .meta { color: var(--muted); font-size: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .machine-pill {
+    background: #23283d; color: var(--cyan); border: 1px solid var(--border);
+    padding: 2px 8px; border-radius: 4px; font-weight: 700;
+  }
+  .top-btn {
+    background: #24283b; border: 1px solid var(--border); color: var(--text);
+    padding: 3px 9px; border-radius: 4px; cursor: pointer; font-family: inherit; font-size: 12px;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .top-btn:hover:not(:disabled) { border-color: var(--border-active); background: var(--sel); }
+  .top-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .main { display: grid; grid-template-columns: 44% 56%; gap: 8px; flex: 1; min-height: 0; }
+  .pane {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+    display: flex; flex-direction: column; min-height: 0; transition: border-color 0.12s ease;
+  }
+  .pane.focused { border-color: var(--border-active); box-shadow: 0 0 0 1px rgba(122,162,247,0.22); }
+  .pane-title {
+    padding: 6px 10px; border-bottom: 1px solid var(--border); color: var(--cyan);
+    font-weight: 700; display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .search-input {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    padding: 3px 8px; font-family: inherit; font-size: 12px; border-radius: 4px; width: 190px;
+  }
+  .search-input:focus { outline: none; border-color: var(--cyan); }
+  .list { overflow-y: auto; flex: 1; padding: 6px; }
+  .group-hdr {
+    color: var(--purple); font-weight: 700; padding: 7px 8px 3px; font-size: 12px;
+    border-bottom: 1px dashed #2b3047; margin-bottom: 5px;
+  }
+  .item {
+    padding: 7px 9px; border-radius: 4px; cursor: pointer; margin-bottom: 4px;
+    border-left: 3px solid transparent; transition: background 0.1s ease;
+  }
+  .item:hover { background: #22263a; }
+  .item.selected { background: var(--sel); border-left-color: var(--border-active); }
+  .item-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+  .branch-name { font-weight: 700; color: var(--text); word-break: break-all; }
+  .item-sub { color: var(--muted); font-size: 12px; margin-top: 2px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .badges { display: inline-flex; gap: 4px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+  .badge { padding: 1px 6px; border-radius: 3px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+  .b-ready { background: #223829; color: var(--green); }
+  .b-active { background: #232d47; color: var(--cyan); }
+  .b-merged { background: #2d2640; color: var(--purple); }
+  .b-archived { background: #2a2c38; color: var(--muted); }
+  .b-dirty { background: #3f311d; color: var(--yellow); }
+  .b-danger { background: #42212b; color: var(--red); }
+  .b-rel { background: #3b2338; color: var(--red); }
+  .b-pick { background: #1e3b3a; color: #2ac3de; }
+  .b-main { background: #262b40; color: var(--muted); }
+  .detail { overflow-y: auto; flex: 1; padding: 12px 14px; }
+  .kv { display: grid; grid-template-columns: 88px 1fr; gap: 6px 10px; margin-bottom: 12px; }
+  .k { color: var(--muted); }
+  .v { word-break: break-word; }
+  .sec-title {
+    color: var(--yellow); font-weight: 700; margin: 14px 0 8px;
+    border-bottom: 1px solid var(--border); padding-bottom: 4px;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .sec-hint { color: var(--muted); font-size: 11px; font-weight: 400; }
+  .repo-card {
+    background: var(--card); border: 1px solid #282e45; border-radius: 6px;
+    padding: 9px 11px; margin-bottom: 8px; cursor: pointer; transition: all 0.12s ease;
+  }
+  .repo-card:hover { border-color: #465278; background: #1c2033; }
+  .repo-card.selected {
+    border-color: var(--border-active); background: var(--sel-card);
+    box-shadow: inset 3px 0 0 var(--border-active);
+  }
+  .repo-card.static-card { cursor: default; }
+  .repo-card.static-card:hover { border-color: #282e45; background: var(--card); }
+  .repo-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .repo-name { color: var(--cyan); font-weight: 700; }
+  .wt-path { color: var(--muted); font-size: 12px; margin-top: 4px; word-break: break-all; }
+  .wt-path b { color: var(--text); }
+  .card-actions {
+    display: flex; gap: 6px; margin-top: 8px; padding-top: 7px;
+    border-top: 1px dashed #29304a; flex-wrap: wrap;
+  }
+  .act-btn {
+    background: #23283d; border: 1px solid #38405e; color: var(--text);
+    padding: 3px 8px; border-radius: 4px; cursor: pointer; font-family: inherit; font-size: 11px;
+    transition: all 0.12s ease;
+  }
+  .act-btn:hover:not(:disabled) { border-color: var(--border-active); background: var(--sel); }
+  .act-btn.danger { color: var(--red); border-color: #5a2b39; background: #2c1b24; }
+  .act-btn.danger:hover:not(:disabled) { border-color: var(--red); background: #45212e; }
+  .act-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  a { color: var(--border-active); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .footer {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 10px; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center;
+    justify-content: space-between; font-size: 12px;
+  }
+  .keys { display: flex; flex-wrap: wrap; gap: 6px 9px; align-items: center; }
+  .key-btn {
+    cursor: pointer; color: var(--text); user-select: none; padding: 2px 4px; border-radius: 4px;
+    display: inline-flex; align-items: center; gap: 3px;
+  }
+  .key-btn:hover { background: var(--sel); }
+  kbd {
+    background: #292e42; color: var(--yellow); border: 1px solid #414868;
+    border-radius: 4px; padding: 0 5px; font-family: inherit; font-weight: 700; font-size: 11px;
+  }
+  .toast { font-weight: 700; font-size: 12px; max-width: 42vw; text-align: right; word-break: break-word; }
+  .toast.info { color: var(--cyan); }
+  .toast.success { color: var(--green); }
+  .toast.warn { color: var(--yellow); }
+  .toast.error { color: var(--red); }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(8, 10, 16, 0.72); display: none;
+    align-items: center; justify-content: center; z-index: 100;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border-active); border-radius: 8px;
+    width: 520px; max-width: 94vw; padding: 16px; box-shadow: 0 18px 48px rgba(0,0,0,0.55);
+  }
+  .modal.danger-modal { border-color: var(--red); }
+  .modal h3 { margin: 0 0 10px; color: var(--cyan); font-size: 14px; }
+  .modal.danger-modal h3 { color: var(--red); }
+  .modal-meta {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 5px;
+    padding: 9px 11px; margin-bottom: 10px; font-size: 12px;
+  }
+  .modal-meta .kv { margin-bottom: 0; grid-template-columns: 78px 1fr; gap: 4px 8px; }
+  .warn-banner {
+    background: #3d1d28; border: 1px solid var(--red); color: #ffb3c1;
+    border-radius: 5px; padding: 8px 10px; margin-bottom: 10px; font-size: 12px; font-weight: 700;
+  }
+  .info-banner {
+    background: #1d293d; border: 1px solid var(--border-active); color: var(--text);
+    border-radius: 5px; padding: 8px 10px; margin-bottom: 10px; font-size: 12px;
+  }
+  .modal input {
+    width: 100%; background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    padding: 8px 10px; font-family: inherit; font-size: 13px; border-radius: 4px; margin-bottom: 12px;
+  }
+  .modal input:focus { outline: none; border-color: var(--cyan); }
+  .modal.danger-modal input:focus { border-color: var(--red); }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+  .btn {
+    background: #292e42; border: 1px solid var(--border); color: var(--text);
+    padding: 5px 12px; border-radius: 4px; cursor: pointer; font-family: inherit; font-size: 12px;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--border-active); }
+  .btn.primary { background: var(--border-active); color: #14161f; font-weight: 700; border-color: transparent; }
+  .btn.danger { background: var(--red); color: #14161f; font-weight: 700; border-color: transparent; }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .empty-state { padding: 18px; color: var(--muted); }
+  @media (max-width: 900px) {
+    .main { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="tabs">
+      <span class="brand">wtl v0.3.0</span>
+      <div class="tab active" data-tab="active">[1] Active <span id="cnt-active"></span></div>
+      <div class="tab" data-tab="audit">[2] Audit <span id="cnt-audit"></span></div>
+      <div class="tab" data-tab="done">[3] Done <span id="cnt-done"></span></div>
+    </div>
+    <div class="meta">
+      <span id="picked-info"></span>
+      <span class="machine-pill" id="machine-pill">machine: -</span>
+      <button class="top-btn" id="btn-sync" type="button"><kbd>s</kbd> 同步</button>
+      <button class="top-btn" id="btn-pull-push" type="button"><kbd>p</kbd> 推拉</button>
+    </div>
+  </div>
+
+  <div class="main">
+    <div class="pane focused" id="left-pane">
+      <div class="pane-title">
+        <span id="left-title">分支列表</span>
+        <input class="search-input" id="search" placeholder="/ 搜索分支、摘要、仓或版本..." />
+      </div>
+      <div class="list" id="list"></div>
+    </div>
+
+    <div class="pane" id="right-pane">
+      <div class="pane-title">
+        <span id="right-title">详情</span>
+        <span id="right-badge"></span>
+      </div>
+      <div class="detail" id="detail"></div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <div class="keys">
+      <span class="key-btn" data-key="up"><kbd>k</kbd>/<kbd>↑</kbd> 上</span>
+      <span class="key-btn" data-key="down"><kbd>j</kbd>/<kbd>↓</kbd> 下</span>
+      <span class="key-btn" data-key="focus"><kbd>h</kbd>/<kbd>l</kbd> 切栏</span>
+      <span class="key-btn" data-key="tab"><kbd>Tab</kbd> 切页</span>
+      <span class="key-btn" data-key="search"><kbd>/</kbd> 搜索</span>
+      <span class="key-btn" data-key="pick"><kbd>Space</kbd> 勾选</span>
+      <span class="key-btn" data-key="copy-list"><kbd>c</kbd> 清单</span>
+      <span class="key-btn" data-key="release"><kbd>v</kbd> 版本</span>
+      <span class="key-btn" data-key="summary"><kbd>e</kbd> 摘要</span>
+      <span class="key-btn" data-key="ready"><kbd>r</kbd> ready</span>
+      <span class="key-btn" data-key="done"><kbd>d</kbd> 归档</span>
+      <span class="key-btn" data-key="open-mr"><kbd>o</kbd> MR</span>
+      <span class="key-btn" data-key="copy-path"><kbd>y</kbd> 路径</span>
+      <span class="key-btn" data-key="delete"><kbd>x</kbd> 删除</span>
+      <span class="key-btn" data-key="sync"><kbd>s</kbd> 同步</span>
+      <span class="key-btn" data-key="pull-push"><kbd>p</kbd> 推拉</span>
+    </div>
+    <span class="toast info" id="toast">正在加载台账...</span>
+  </div>
+</div>
+
+<!-- Edit / Done Modal -->
+<div class="modal-backdrop" id="edit-modal-bg">
+  <div class="modal" id="edit-modal">
+    <h3 id="edit-modal-title">编辑</h3>
+    <div id="edit-modal-body"></div>
+    <input id="edit-modal-input" autocomplete="off" />
+    <div class="modal-actions" id="edit-modal-actions"></div>
+  </div>
+</div>
+
+<!-- Safe Delete Worktree Modal -->
+<div class="modal-backdrop" id="del-modal-bg">
+  <div class="modal danger-modal">
+    <h3>安全删除 Worktree</h3>
+    <div class="modal-meta" id="del-modal-meta"></div>
+    <div id="del-modal-banner"></div>
+    <input id="del-modal-input" autocomplete="off" spellcheck="false" />
+    <div class="modal-actions">
+      <button class="btn" id="del-cancel-btn" type="button">取消 (Esc)</button>
+      <button class="btn danger" id="del-confirm-btn" type="button" disabled>确认删除 (Enter)</button>
+    </div>
+  </div>
+</div>
+
+<script>
+window.__WTL_TOKEN__ = "__WTL_SESSION_TOKEN__";
+
+const state = {
+  payload: null,
+  tab: 'active',
+  focus: 'left',
+  query: '',
+  leftIdx: 0,
+  rightIdx: 0,
+  picked: new Set(),
+  busy: false,
+  modal: null,
+};
+
+function escapeHtml(raw) {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeUrl(raw) {
+  const s = String(raw ?? '').trim();
+  if (/^https?:\/\//i.test(s)) return s;
+  return '';
+}
+
+function shortRepo(repo) {
+  const aliases = state.payload?.ledger?.repo_aliases || {};
+  return aliases[repo] || repo;
+}
+
+function resolveAbsPath(wtRel) {
+  if (!wtRel) return '';
+  if (wtRel.startsWith('/') || /^[A-Za-z]:[\\/]/.test(wtRel)) return wtRel;
+  const root = (state.payload?.workspace_root || '').replace(/\/+$/, '');
+  return root ? `${root}/${wtRel}` : wtRel;
+}
+
+function setToast(msg, level = 'info') {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = `toast ${level}`;
+}
+
+async function apiGet(path) {
+  const res = await fetch(path, { headers: { 'Accept': 'application/json' } });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+  return data;
+}
+
+async function apiPost(path, body = {}) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Wtl-Token': window.__WTL_TOKEN__ || '',
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+  return data;
+}
+
+function setBusy(v) {
+  state.busy = v;
+  document.getElementById('btn-sync').disabled = v;
+  document.getElementById('btn-pull-push').disabled = v;
+}
+
+function groupBranches() {
+  const entries = state.payload?.ledger?.entries || [];
+  const byBranch = new Map();
+  for (const e of entries) {
+    if (!byBranch.has(e.branch)) byBranch.set(e.branch, []);
+    byBranch.get(e.branch).push(e);
+  }
+  const active = [];
+  const done = [];
+  for (const [branch, list] of byBranch.entries()) {
+    list.sort((a, b) => a.repo.localeCompare(b.repo));
+    const anyOpen = list.some(e => e.status === 'active' || e.status === 'ready');
+    const anyReady = list.some(e => e.status === 'ready');
+    const anyMerged = list.some(e => e.status === 'merged');
+    const releases = [...new Set(list.map(e => e.release).filter(Boolean))];
+    const summary =
+      (list.find(e => e.summary)?.summary) ||
+      (list.find(e => e.auto_summary)?.auto_summary) ||
+      '-';
+    const repos = [...new Set(list.map(e => shortRepo(e.repo)))].sort();
+    const machines = [...new Set(list.flatMap(e => Object.keys(e.machines || {})))].sort();
+    const dirty = list.reduce(
+      (acc, e) => acc + Object.values(e.machines || {}).reduce((s, m) => s + (m.dirty || 0), 0),
+      0
+    );
+    const mrs = [...new Set(list.map(e => safeUrl(e.mr)).filter(Boolean))];
+    const g = {
+      branch,
+      entries: list,
+      anyOpen,
+      anyReady,
+      anyMerged,
+      release: releases[0] || '',
+      summary,
+      repos,
+      machines,
+      dirty,
+      mrs,
+    };
+    if (anyOpen) active.push(g);
+    else done.push(g);
+  }
+  active.sort((a, b) => (b.release ? 1 : 0) - (a.release ? 1 : 0) || a.branch.localeCompare(b.branch));
+  done.sort((a, b) => (b.release || '').localeCompare(a.release || '') || a.branch.localeCompare(b.branch));
+  return { active, done };
+}
+
+function getAuditRows() {
+  const audit = state.payload?.audit;
+  if (!audit) return [];
+  const rows = [];
+  for (const item of audit.merged_leftovers || []) {
+    rows.push({
+      kind: 'leftover',
+      kindLabel: '已合入残留',
+      machine: item.machine,
+      repo: item.repo,
+      branch: item.branch,
+      status: item.status,
+      release: item.release || '',
+      worktree: item.worktree || '',
+      dirty: item.dirty || 0,
+      is_main_wt: Boolean(item.is_main_wt),
+      last_commit_at: '',
+    });
+  }
+  for (const item of audit.stale_worktrees || []) {
+    rows.push({
+      kind: 'stale',
+      kindLabel: `超 ${item.idle_days} 天未动`,
+      machine: item.machine,
+      repo: item.repo,
+      branch: item.branch,
+      status: item.status,
+      release: '',
+      worktree: item.worktree || '',
+      dirty: item.dirty || 0,
+      is_main_wt: Boolean(item.is_main_wt),
+      last_commit_at: item.last_commit_at || item.last_seen_at || '',
+    });
+  }
+  return rows;
+}
+
+function currentItems() {
+  const q = state.query.trim().toLowerCase();
+  if (state.tab === 'audit') {
+    return getAuditRows().filter(r =>
+      !q ||
+      r.branch.toLowerCase().includes(q) ||
+      r.repo.toLowerCase().includes(q) ||
+      shortRepo(r.repo).toLowerCase().includes(q) ||
+      r.worktree.toLowerCase().includes(q) ||
+      r.machine.toLowerCase().includes(q)
+    );
+  }
+  const { active, done } = groupBranches();
+  const source = state.tab === 'active' ? active : done;
+  return source.filter(g =>
+    !q ||
+    g.branch.toLowerCase().includes(q) ||
+    g.summary.toLowerCase().includes(q) ||
+    g.repos.join(',').toLowerCase().includes(q) ||
+    g.entries.some(e => e.repo.toLowerCase().includes(q)) ||
+    g.release.toLowerCase().includes(q)
+  );
+}
+
+function currentSelectedBranch() {
+  if (state.tab === 'audit') return null;
+  return currentItems()[state.leftIdx] || null;
+}
+
+function currentRightEntries() {
+  const b = currentSelectedBranch();
+  return b ? b.entries : [];
+}
+
+function pickPrimaryWorktree(entry) {
+  const curMachine = state.payload?.machine || '';
+  const entries = Object.entries(entry.machines || {});
+  if (!entries.length) return null;
+  const local = entries.find(([m]) => m === curMachine);
+  const [machine, info] = local || entries[0];
+  const isMain = info.is_main_wt === true || (entry.repo && info.worktree === entry.repo);
+  return {
+    repo: entry.repo,
+    branch: entry.branch,
+    machine,
+    worktree: info.worktree || '',
+    dirty: info.dirty || 0,
+    is_main_wt: Boolean(isMain),
+  };
+}
+
+function deleteGuardReason(target) {
+  const curMachine = state.payload?.machine || '';
+  if (!target || !target.worktree) return '当前无本地 worktree 可删除';
+  if (target.is_main_wt) return '主仓目录禁止通过 worktree remove 删除';
+  if (target.machine !== curMachine) return `位于远端机器 ${target.machine}，请在该机器上清理`;
+  return '';
+}
+
+function render() {
+  if (!state.payload) return;
+  const { active, done } = groupBranches();
+  const auditAll = getAuditRows();
+
+  document.getElementById('cnt-active').textContent = `(${active.length})`;
+  document.getElementById('cnt-audit').textContent = `(${auditAll.length})`;
+  document.getElementById('cnt-done').textContent = `(${done.length})`;
+  document.getElementById('machine-pill').textContent = `本机: ${state.payload.machine || '-'}`;
+
+  const pickedEl = document.getElementById('picked-info');
+  pickedEl.innerHTML = state.picked.size
+    ? `<span class="badge b-pick">已勾选发版 ${state.picked.size} 项</span>`
+    : '';
+
+  document.querySelectorAll('.tab').forEach(el => {
+    el.classList.toggle('active', el.dataset.tab === state.tab);
+  });
+
+  document.getElementById('left-pane').classList.toggle('focused', state.focus === 'left');
+  document.getElementById('right-pane').classList.toggle('focused', state.focus === 'right');
+
+  const items = currentItems();
+  if (state.leftIdx >= items.length) state.leftIdx = Math.max(0, items.length - 1);
+
+  const rightEntries = currentRightEntries();
+  if (state.rightIdx >= rightEntries.length) state.rightIdx = Math.max(0, rightEntries.length - 1);
+  if (state.tab === 'audit' && state.focus === 'right') state.focus = 'left';
+
+  document.getElementById('left-title').textContent =
+    state.tab === 'audit' ? `巡检项 (${items.length})` : `需求分支 (${items.length})`;
+
+  const listEl = document.getElementById('list');
+  if (!items.length) {
+    listEl.innerHTML = `<div class="empty-state">${
+      state.tab === 'audit'
+        ? '当前无已合入残留或超 14 天未提交的 linked worktree。'
+        : '无匹配分支记录'
+    }</div>`;
+    renderDetail(null);
+    return;
+  }
+
+  let html = '';
+  let lastGroup = null;
+  items.forEach((it, idx) => {
+    const selCls = idx === state.leftIdx ? ' selected' : '';
+    const arrow = idx === state.leftIdx ? '▸ ' : '  ';
+    if (state.tab === 'audit') {
+      const dirtyHtml = it.dirty ? `<span class="badge b-danger">dirty:${it.dirty}</span>` : '';
+      html += `
+        <div class="item${selCls}" data-left-idx="${idx}">
+          <div class="item-top">
+            <span class="branch-name">${arrow}${escapeHtml(it.branch)}</span>
+            <span class="badges">
+              <span class="badge b-dirty">${escapeHtml(it.kindLabel)}</span>
+              ${dirtyHtml}
+            </span>
+          </div>
+          <div class="item-sub">
+            <span>${escapeHtml(it.machine)}</span>
+            <span>${escapeHtml(shortRepo(it.repo))}</span>
+            <span>${escapeHtml(it.worktree)}</span>
+          </div>
+        </div>
+      `;
+    } else {
+      const grp = state.tab === 'active'
+        ? (it.release ? `待发版 · ${it.release}` : '开发中（未定版本）')
+        : (it.release ? `已发版 · ${it.release}` : '已合入主干 / 已归档');
+      if (grp !== lastGroup) {
+        html += `<div class="group-hdr">${escapeHtml(grp)}</div>`;
+        lastGroup = grp;
+      }
+      const picked = state.picked.has(it.branch);
+      const statusBadge = it.anyReady
+        ? '<span class="badge b-ready">✓ ready</span>'
+        : (it.anyOpen
+            ? '<span class="badge b-active">active</span>'
+            : (it.anyMerged
+                ? '<span class="badge b-merged">merged</span>'
+                : '<span class="badge b-archived">archived</span>'));
+      const dirtyBadge = it.dirty ? `<span class="badge b-dirty">dirty:${it.dirty}</span>` : '';
+      const relBadge = it.release ? `<span class="badge b-rel">${escapeHtml(it.release)}</span>` : '';
+      const pickMark = picked ? '<span class="badge b-pick">[✓发版]</span> ' : '';
+      html += `
+        <div class="item${selCls}" data-left-idx="${idx}">
+          <div class="item-top">
+            <span class="branch-name">${arrow}${pickMark}${escapeHtml(it.branch)}</span>
+            <span class="badges">${relBadge}${statusBadge}${dirtyBadge}</span>
+          </div>
+          <div class="item-sub">
+            <span>${escapeHtml(it.repos.join(', '))}</span>
+            ${it.machines.length ? `<span>[${escapeHtml(it.machines.join(', '))}]</span>` : ''}
+            ${it.mrs.length ? `<span style="color:var(--border-active)">${it.mrs.length} MR</span>` : ''}
+          </div>
+        </div>
+      `;
+    }
+  });
+  listEl.innerHTML = html;
+
+  const selNode = listEl.querySelector('.item.selected');
+  if (selNode) selNode.scrollIntoView({ block: 'nearest' });
+
+  renderDetail(items[state.leftIdx]);
+}
+
+function renderAuditOverviewHtml() {
+  const summary = state.payload?.audit?.summary_by_machine || {};
+  const entries = Object.entries(summary);
+  if (!entries.length) {
+    return '<div class="empty-state">暂无机器统计记录。</div>';
+  }
+  return `
+    <div class="sec-title">各机器 Worktree 概览</div>
+    ${entries.map(([m, c]) => `
+      <div class="repo-card static-card">
+        <div class="repo-row">
+          <span class="repo-name">${escapeHtml(m)}</span>
+          <span class="badges">
+            <span class="badge b-active">总计 ${c.total}</span>
+            <span class="badge b-ready">linked ${c.linked}</span>
+            <span class="badge b-main">主仓 ${c.main}</span>
+          </span>
+        </div>
+      </div>
+    `).join('')}
+  `;
+}
+
+function renderDetail(it) {
+  const titleEl = document.getElementById('right-title');
+  const badgeEl = document.getElementById('right-badge');
+  const detailEl = document.getElementById('detail');
+
+  if (!it) {
+    titleEl.textContent = '详情';
+    badgeEl.innerHTML = '';
+    detailEl.innerHTML = state.tab === 'audit'
+      ? renderAuditOverviewHtml()
+      : '<div class="empty-state">请选择左侧分支</div>';
+    return;
+  }
+
+  if (state.tab === 'audit') {
+    const absPath = resolveAbsPath(it.worktree);
+    const guardReason = deleteGuardReason(it);
+    titleEl.textContent = `巡检项: ${it.branch}`;
+    badgeEl.innerHTML = `<span class="badge b-dirty">${escapeHtml(it.kindLabel)}</span>`;
+    detailEl.innerHTML = `
+      <div class="kv">
+        <div class="k">机器</div><div class="v">${escapeHtml(it.machine)}</div>
+        <div class="k">仓库</div><div class="v">${escapeHtml(shortRepo(it.repo))} (${escapeHtml(it.repo)})</div>
+        <div class="k">状态</div><div class="v">${escapeHtml(it.status)}${it.release ? ` · ${escapeHtml(it.release)}` : ''}</div>
+        <div class="k">相对路径</div><div class="v">${escapeHtml(it.worktree || '-')}</div>
+        <div class="k">绝对路径</div><div class="v">${escapeHtml(absPath || '-')}</div>
+        <div class="k">脏文件</div><div class="v">${it.dirty ? `<span class="badge b-danger">dirty:${it.dirty}</span>` : '<span class="badge b-ready">clean</span>'}</div>
+        ${it.last_commit_at ? `<div class="k">最后提交</div><div class="v">${escapeHtml(it.last_commit_at)}</div>` : ''}
+      </div>
+      <div class="card-actions" style="border-top:none;padding-top:0;margin-bottom:12px;">
+        <button class="act-btn" type="button" data-audit-action="copy-path">复制路径 (y)</button>
+        <button class="act-btn danger" type="button" data-audit-action="delete" ${guardReason ? `disabled title="${escapeHtml(guardReason)}"` : ''}>删除 worktree (x)</button>
+      </div>
+      ${renderAuditOverviewHtml()}
+    `;
+    return;
+  }
+
+  titleEl.textContent = `详情: ${it.branch}`;
+  badgeEl.innerHTML = it.release
+    ? `<span class="badge b-rel">目标版本 ${escapeHtml(it.release)}</span>`
+    : '<span style="color:var(--muted);font-size:12px">按 v 设定目标版本</span>';
+
+  const cardsHtml = it.entries.map((e, cardIdx) => {
+    const isCardSelected = state.focus === 'right' && cardIdx === state.rightIdx;
+    const ms = Object.entries(e.machines || {});
+    const wtHtml = ms.length
+      ? ms.map(([m, info]) => {
+          const isMain = info.is_main_wt === true || (e.repo && info.worktree === e.repo);
+          const mainBadge = isMain ? ' <span class="badge b-main">主仓</span>' : '';
+          const dirtyPart = info.dirty
+            ? `, <span style="color:var(--yellow)">dirty:${info.dirty}</span>`
+            : ', <span style="color:var(--green)">clean</span>';
+          return `<div class="wt-path"><b>${escapeHtml(m)}</b>: ${escapeHtml(info.worktree)} (${escapeHtml(info.head || '-')}${dirtyPart})${mainBadge}</div>`;
+        }).join('')
+      : '<div class="wt-path">当前无本地 worktree</div>';
+
+    const validMr = safeUrl(e.mr);
+    const mrHtml = validMr
+      ? `<div class="wt-path">MR: <a href="${escapeHtml(validMr)}" target="_blank" rel="noopener noreferrer">${escapeHtml(validMr)}</a></div>`
+      : '';
+    const notesHtml = e.notes
+      ? `<div class="wt-path">备注: ${escapeHtml(e.notes)}</div>`
+      : '';
+
+    const primary = pickPrimaryWorktree(e);
+    const delReason = deleteGuardReason(primary);
+    const statusCls = `b-${['active', 'ready', 'merged', 'archived'].includes(e.status) ? e.status : 'active'}`;
+
+    return `
+      <div class="repo-card${isCardSelected ? ' selected' : ''}" data-card-idx="${cardIdx}">
+        <div class="repo-row">
+          <span class="repo-name">${isCardSelected ? '▸ ' : ''}${escapeHtml(shortRepo(e.repo))} <span style="color:var(--muted);font-weight:400">(${escapeHtml(e.repo)})</span></span>
+          <span class="badge ${statusCls}">${escapeHtml(e.status)}${e.released_in ? ` · ${escapeHtml(e.released_in)}` : ''}</span>
+        </div>
+        ${wtHtml}${mrHtml}${notesHtml}
+        <div class="card-actions">
+          <button class="act-btn" type="button" data-card-action="copy-path" data-card-idx="${cardIdx}" ${primary ? '' : 'disabled title="无本地 worktree 路径"'}>复制路径 (y)</button>
+          <button class="act-btn" type="button" data-card-action="open-mr" data-card-idx="${cardIdx}" ${validMr ? '' : 'disabled title="未配置有效的 http/https MR 链接"'}>打开 MR (o)</button>
+          <button class="act-btn danger" type="button" data-card-action="delete" data-card-idx="${cardIdx}" ${delReason ? `disabled title="${escapeHtml(delReason)}"` : ''}>删除 worktree (x)</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  detailEl.innerHTML = `
+    <div class="kv">
+      <div class="k">摘要</div><div class="v">${escapeHtml(it.summary)}</div>
+      <div class="k">涉及仓</div><div class="v">${escapeHtml(it.repos.join(', '))}</div>
+      <div class="k">所在机器</div><div class="v">${escapeHtml(it.machines.join(', ') || '-')}</div>
+      <div class="k">目标版本</div><div class="v">${it.release ? escapeHtml(it.release) : '<span style="color:var(--muted)">未定（按 v 设置）</span>'}</div>
+    </div>
+    <div class="sec-title">
+      <span>涉及仓与 Worktree (${it.entries.length})</span>
+      <span class="sec-hint">点击卡片或按 l 聚焦右栏</span>
+    </div>
+    ${cardsHtml}
+  `;
+
+  if (state.focus === 'right') {
+    const selCard = detailEl.querySelector('.repo-card.selected');
+    if (selCard) selCard.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function move(delta) {
+  if (state.focus === 'right' && state.tab !== 'audit') {
+    const cards = currentRightEntries();
+    if (!cards.length) return;
+    state.rightIdx = (state.rightIdx + delta + cards.length) % cards.length;
+    render();
+    return;
+  }
+  const items = currentItems();
+  if (!items.length) return;
+  state.leftIdx = (state.leftIdx + delta + items.length) % items.length;
+  state.rightIdx = 0;
+  render();
+}
+
+function switchFocus(target) {
+  if (target === 'right') {
+    if (state.tab === 'audit' || !currentRightEntries().length) {
+      setToast('当前页无右侧仓卡片可聚焦', 'warn');
+      return;
+    }
+    state.focus = 'right';
+  } else {
+    state.focus = 'left';
+  }
+  render();
+}
+
+function switchTab(tab) {
+  state.tab = tab;
+  state.focus = 'left';
+  state.leftIdx = 0;
+  state.rightIdx = 0;
+  render();
+}
+
+function nextTab(step = 1) {
+  const order = ['active', 'audit', 'done'];
+  const next = order[(order.indexOf(state.tab) + step + order.length) % order.length];
+  switchTab(next);
+}
+
+function focusSearch() {
+  const el = document.getElementById('search');
+  el.focus();
+  el.select();
+}
+
+function togglePick() {
+  const it = currentSelectedBranch();
+  if (!it) return;
+  if (state.picked.has(it.branch)) {
+    state.picked.delete(it.branch);
+    setToast(`取消勾选：${it.branch}`, 'info');
+  } else {
+    state.picked.add(it.branch);
+    setToast(`已勾选发版：${it.branch}`, 'success');
+  }
+  render();
+}
+
+async function copyText(text, successMsg) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    setToast(successMsg, 'success');
+  } catch (err) {
+    setToast(`复制失败：${err.message || err}`, 'error');
+  }
+}
+
+function copyReleaseList() {
+  const { active, done } = groupBranches();
+  const all = [...active, ...done];
+  const picked = all.filter(g => state.picked.has(g.branch));
+  if (!picked.length) {
+    setToast('先按 Space 勾选要发版的分支，再按 c 复制清单', 'warn');
+    return;
+  }
+  const text = picked.map(g => `- ${g.branch} [${g.repos.join('/')}]：${g.summary}`).join('\n');
+  copyText(text, `已复制 ${picked.length} 条发版清单到剪贴板`);
+}
+
+function copyWorktreePath(cardIdx = null) {
+  if (state.tab === 'audit') {
+    const it = currentItems()[state.leftIdx];
+    if (!it || !it.worktree) {
+      setToast('当前巡检项无 worktree 路径', 'warn');
+      return;
+    }
+    const abs = resolveAbsPath(it.worktree);
+    copyText(abs, `已复制路径：${abs}`);
+    return;
+  }
+  const b = currentSelectedBranch();
+  if (!b) return;
+  const idx = cardIdx !== null ? cardIdx : (state.focus === 'right' ? state.rightIdx : 0);
+  const entry = b.entries[idx] || b.entries[0];
+  let primary = entry ? pickPrimaryWorktree(entry) : null;
+  if (!primary && cardIdx === null && state.focus === 'left') {
+    for (const e of b.entries) {
+      primary = pickPrimaryWorktree(e);
+      if (primary) break;
+    }
+  }
+  if (!primary || !primary.worktree) {
+    setToast('当前分支无本地 worktree 路径', 'warn');
+    return;
+  }
+  const abs = resolveAbsPath(primary.worktree);
+  copyText(abs, `已复制路径：${abs}`);
+}
+
+function openMrLink(cardIdx = null) {
+  if (state.tab === 'audit') return;
+  const b = currentSelectedBranch();
+  if (!b) return;
+  let url = '';
+  if (cardIdx !== null || state.focus === 'right') {
+    const idx = cardIdx !== null ? cardIdx : state.rightIdx;
+    const entry = b.entries[idx];
+    url = entry ? safeUrl(entry.mr) : '';
+  } else {
+    url = b.mrs[0] || '';
+  }
+  if (!url) {
+    setToast('未配置有效的 http/https MR 链接', 'warn');
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+  setToast(`已打开 MR：${url}`, 'info');
+}
+
+function openEditModal(kind) {
+  const it = currentSelectedBranch();
+  if (!it) return;
+  state.modal = { kind, branch: it.branch };
+  const titleEl = document.getElementById('edit-modal-title');
+  const bodyEl = document.getElementById('edit-modal-body');
+  const inputEl = document.getElementById('edit-modal-input');
+  const actionsEl = document.getElementById('edit-modal-actions');
+
+  if (kind === 'release') {
+    titleEl.textContent = `设定目标版本 (${it.branch})`;
+    bodyEl.innerHTML = '<div class="info-banner">留空并确定可清除当前目标版本号，将同步更新该分支下全部仓条目。</div>';
+    inputEl.style.display = 'block';
+    inputEl.placeholder = '例如：2.1.0';
+    inputEl.value = it.release || '';
+    actionsEl.innerHTML = `
+      <button class="btn" type="button" data-modal-action="cancel">取消 (Esc)</button>
+      <button class="btn primary" type="button" data-modal-action="save">保存 (Enter)</button>
+    `;
+  } else if (kind === 'summary') {
+    titleEl.textContent = `编辑摘要 (${it.branch})`;
+    bodyEl.innerHTML = '<div class="info-banner">将批量更新该分支下全部仓条目的人工摘要并重渲 BRANCHES.md。</div>';
+    inputEl.style.display = 'block';
+    inputEl.placeholder = '输入简短人话摘要...';
+    inputEl.value = it.summary === '-' ? '' : it.summary;
+    actionsEl.innerHTML = `
+      <button class="btn" type="button" data-modal-action="cancel">取消 (Esc)</button>
+      <button class="btn primary" type="button" data-modal-action="save">保存 (Enter)</button>
+    `;
+  } else if (kind === 'done') {
+    titleEl.textContent = `标记分支完成 (${it.branch})`;
+    bodyEl.innerHTML = '<div class="info-banner">选择结束状态（会写入 manual_status = true 并同步重渲 BRANCHES.md）：</div>';
+    inputEl.style.display = 'none';
+    actionsEl.innerHTML = `
+      <button class="btn" type="button" data-modal-action="cancel">取消 (Esc)</button>
+      <button class="btn" type="button" data-modal-action="done-archived">标为 archived</button>
+      <button class="btn primary" type="button" data-modal-action="done-merged">标为 merged (Enter)</button>
+    `;
+  }
+
+  document.getElementById('edit-modal-bg').classList.add('open');
+  if (kind !== 'done') {
+    inputEl.focus();
+    inputEl.select();
+  }
+}
+
+function closeModals() {
+  state.modal = null;
+  document.getElementById('edit-modal-bg').classList.remove('open');
+  document.getElementById('del-modal-bg').classList.remove('open');
+}
+
+async function submitEditModal(doneStatus = null) {
+  if (!state.modal || state.busy) return;
+  const { kind, branch } = state.modal;
+  const val = document.getElementById('edit-modal-input').value.trim();
+  closeModals();
+  setBusy(true);
+  try {
+    if (kind === 'release') {
+      state.payload = await apiPost('/api/release', { branch, release: val });
+      setToast(`已更新目标版本：${val || '未定'}`, 'success');
+    } else if (kind === 'summary') {
+      state.payload = await apiPost('/api/summary', { branch, summary: val });
+      setToast('已更新摘要并重渲 BRANCHES.md', 'success');
+    } else if (kind === 'done') {
+      const status = doneStatus || 'merged';
+      state.payload = await apiPost('/api/done', { branch, status });
+      setToast(`已标记 ${branch} -> ${status}`, 'success');
+    }
+    render();
+  } catch (err) {
+    setToast(err.message, 'error');
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function toggleReady() {
+  const it = currentSelectedBranch();
+  if (!it || state.tab !== 'active' || state.busy) return;
+  setBusy(true);
+  try {
+    state.payload = await apiPost('/api/toggle-ready', { branch: it.branch });
+    setToast(`已切换 ${it.branch} 的 ready 状态`, 'success');
+    render();
+  } catch (err) {
+    setToast(err.message, 'error');
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function runSync() {
+  if (state.busy) return;
+  setBusy(true);
+  setToast('正在扫描本机工作区...', 'info');
+  try {
+    const res = await apiPost('/api/sync', {});
+    state.payload = res.state;
+    setToast(res.message || 'sync 完成', 'success');
+    render();
+  } catch (err) {
+    setToast(err.message, 'error');
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function runPullPush() {
+  if (state.busy) return;
+  setBusy(true);
+  setToast('正在执行 pull + push...', 'info');
+  try {
+    const res = await apiPost('/api/pull-push', {});
+    state.payload = res.state;
+    setToast(res.message || 'pull + push 完成', 'success');
+    render();
+  } catch (err) {
+    setToast(err.message, 'error');
+  } finally {
+    setBusy(false);
+  }
+}
+
+function openDeleteModalForTarget(target) {
+  const reason = deleteGuardReason(target);
+  if (reason) {
+    setToast(reason, 'warn');
+    return;
+  }
+  const absPath = resolveAbsPath(target.worktree);
+  state.modal = { kind: 'delete', target, absPath };
+
+  const metaEl = document.getElementById('del-modal-meta');
+  metaEl.innerHTML = `
+    <div class="kv">
+      <div class="k">仓库</div><div class="v">${escapeHtml(shortRepo(target.repo))} (${escapeHtml(target.repo)})</div>
+      <div class="k">分支</div><div class="v">${escapeHtml(target.branch)}</div>
+      <div class="k">机器</div><div class="v">${escapeHtml(target.machine)}</div>
+      <div class="k">绝对路径</div><div class="v">${escapeHtml(absPath)}</div>
+      <div class="k">脏文件数</div><div class="v">${target.dirty > 0 ? `<span class="badge b-danger">${target.dirty} 个未提交变更</span>` : '<span class="badge b-ready">0 (clean)</span>'}</div>
+    </div>
+  `;
+
+  const bannerEl = document.getElementById('del-modal-banner');
+  const inp = document.getElementById('del-modal-input');
+  if (target.dirty > 0) {
+    bannerEl.innerHTML = `<div class="warn-banner">警告：该 worktree 存在 ${target.dirty} 个未提交变更！强删将永久丢失未提交改动。请严格输入 DELETE 并按回车确认。</div>`;
+    inp.placeholder = '严格输入 DELETE 确认强删';
+  } else {
+    bannerEl.innerHTML = `<div class="info-banner">该 linked worktree 目录干净，请输入 <b>y</b> 并按回车确认安全删除。</div>`;
+    inp.placeholder = '输入 y 确认删除';
+  }
+  inp.value = '';
+  document.getElementById('del-confirm-btn').disabled = true;
+  document.getElementById('del-modal-bg').classList.add('open');
+  inp.focus();
+}
+
+function triggerDelete(cardIdx = null) {
+  if (state.tab === 'audit') {
+    const it = currentItems()[state.leftIdx];
+    if (!it) return;
+    openDeleteModalForTarget(it);
+    return;
+  }
+  if (cardIdx === null && state.focus !== 'right') {
+    setToast('请先按 l 切到右栏选中仓卡片（或点击卡片删除按钮）再删除 worktree', 'warn');
+    return;
+  }
+  const entries = currentRightEntries();
+  const idx = cardIdx !== null ? cardIdx : state.rightIdx;
+  const entry = entries[idx];
+  if (!entry) return;
+  openDeleteModalForTarget(pickPrimaryWorktree(entry));
+}
+
+function isDeleteConfirmValid(target, value) {
+  const v = value.trim();
+  if (target.dirty > 0) return v === 'DELETE';
+  return v.toLowerCase() === 'y';
+}
+
+async function submitDeleteModal() {
+  if (!state.modal || state.modal.kind !== 'delete' || state.busy) return;
+  const { target } = state.modal;
+  const confirmation = document.getElementById('del-modal-input').value.trim();
+  if (!isDeleteConfirmValid(target, confirmation)) {
+    setToast(target.dirty > 0 ? '请严格输入 DELETE 确认强删' : '请输入 y 确认删除', 'warn');
+    return;
+  }
+  closeModals();
+  setBusy(true);
+  setToast(`正在删除 worktree (${target.repo}/${target.branch})...`, 'info');
+  try {
+    const res = await apiPost('/api/delete-worktree', {
+      repo: target.repo,
+      branch: target.branch,
+      machine: target.machine,
+      worktree: target.worktree,
+      dirty: target.dirty,
+      confirmation,
+    });
+    state.payload = res.state;
+    setToast(res.message || 'worktree 已删除', 'success');
+    render();
+  } catch (err) {
+    setToast(err.message, 'error');
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function loadInitialState() {
+  try {
+    state.payload = await apiGet('/api/state');
+    setToast('已连接本地台账，支持 lazygit 快捷键或鼠标直接操作', 'success');
+    render();
+  } catch (err) {
+    setToast(`加载失败：${err.message}`, 'error');
+  }
+}
+
+// Event Listeners
+document.querySelectorAll('.tab').forEach(el => {
+  el.addEventListener('click', () => switchTab(el.dataset.tab));
+});
+
+document.getElementById('btn-sync').addEventListener('click', runSync);
+document.getElementById('btn-pull-push').addEventListener('click', runPullPush);
+
+document.getElementById('search').addEventListener('input', e => {
+  state.query = e.target.value;
+  state.leftIdx = 0;
+  state.rightIdx = 0;
+  render();
+});
+
+document.getElementById('left-pane').addEventListener('click', e => {
+  const item = e.target.closest('[data-left-idx]');
+  state.focus = 'left';
+  if (item) {
+    state.leftIdx = Number(item.dataset.leftIdx);
+    state.rightIdx = 0;
+  }
+  render();
+});
+
+document.getElementById('right-pane').addEventListener('click', e => {
+  const auditBtn = e.target.closest('[data-audit-action]');
+  if (auditBtn) {
+    e.stopPropagation();
+    const act = auditBtn.dataset.auditAction;
+    if (act === 'copy-path') copyWorktreePath();
+    else if (act === 'delete') triggerDelete();
+    return;
+  }
+
+  const cardBtn = e.target.closest('[data-card-action]');
+  if (cardBtn) {
+    e.stopPropagation();
+    const idx = Number(cardBtn.dataset.cardIdx);
+    state.focus = 'right';
+    state.rightIdx = idx;
+    render();
+    const act = cardBtn.dataset.cardAction;
+    if (act === 'copy-path') copyWorktreePath(idx);
+    else if (act === 'open-mr') openMrLink(idx);
+    else if (act === 'delete') triggerDelete(idx);
+    return;
+  }
+
+  const card = e.target.closest('[data-card-idx]');
+  if (card) {
+    state.focus = 'right';
+    state.rightIdx = Number(card.dataset.cardIdx);
+    render();
+  }
+});
+
+document.querySelector('.keys').addEventListener('click', e => {
+  const btn = e.target.closest('[data-key]');
+  if (!btn) return;
+  const k = btn.dataset.key;
+  if (k === 'up') move(-1);
+  else if (k === 'down') move(1);
+  else if (k === 'focus') switchFocus(state.focus === 'left' ? 'right' : 'left');
+  else if (k === 'tab') nextTab(1);
+  else if (k === 'search') focusSearch();
+  else if (k === 'pick') togglePick();
+  else if (k === 'copy-list') copyReleaseList();
+  else if (k === 'release') openEditModal('release');
+  else if (k === 'summary') openEditModal('summary');
+  else if (k === 'ready') toggleReady();
+  else if (k === 'done') openEditModal('done');
+  else if (k === 'open-mr') openMrLink();
+  else if (k === 'copy-path') copyWorktreePath();
+  else if (k === 'delete') triggerDelete();
+  else if (k === 'sync') runSync();
+  else if (k === 'pull-push') runPullPush();
+});
+
+document.getElementById('edit-modal-actions').addEventListener('click', e => {
+  const btn = e.target.closest('[data-modal-action]');
+  if (!btn) return;
+  const act = btn.dataset.modalAction;
+  if (act === 'cancel') closeModals();
+  else if (act === 'save') submitEditModal();
+  else if (act === 'done-merged') submitEditModal('merged');
+  else if (act === 'done-archived') submitEditModal('archived');
+});
+
+document.getElementById('del-cancel-btn').addEventListener('click', closeModals);
+document.getElementById('del-confirm-btn').addEventListener('click', submitDeleteModal);
+document.getElementById('del-modal-input').addEventListener('input', e => {
+  if (!state.modal || state.modal.kind !== 'delete') return;
+  document.getElementById('del-confirm-btn').disabled =
+    !isDeleteConfirmValid(state.modal.target, e.target.value);
+});
+
+document.addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+  if (state.modal) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModals();
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (state.modal.kind === 'delete') submitDeleteModal();
+      else submitEditModal(state.modal.kind === 'done' ? 'merged' : null);
+      return;
+    }
+    return;
+  }
+
+  const searchEl = document.getElementById('search');
+  if (document.activeElement === searchEl) {
+    if (e.key === 'Escape' || e.key === 'Enter') {
+      e.preventDefault();
+      searchEl.blur();
+    }
+    return;
+  }
+
+  if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); move(1); }
+  else if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
+  else if (e.key === 'h' || e.key === 'ArrowLeft') { e.preventDefault(); switchFocus('left'); }
+  else if (e.key === 'l' || e.key === 'ArrowRight') { e.preventDefault(); switchFocus('right'); }
+  else if (e.key === 'Tab') { e.preventDefault(); nextTab(e.shiftKey ? -1 : 1); }
+  else if (e.key === '1') { e.preventDefault(); switchTab('active'); }
+  else if (e.key === '2') { e.preventDefault(); switchTab('audit'); }
+  else if (e.key === '3') { e.preventDefault(); switchTab('done'); }
+  else if (e.key === '/') { e.preventDefault(); focusSearch(); }
+  else if (e.key === 'Escape' && state.query) {
+    e.preventDefault();
+    state.query = '';
+    searchEl.value = '';
+    state.leftIdx = 0;
+    state.rightIdx = 0;
+    render();
+  }
+  else if (e.key === ' ') { e.preventDefault(); togglePick(); }
+  else if (e.key === 'c') { e.preventDefault(); copyReleaseList(); }
+  else if (e.key === 'v') { e.preventDefault(); openEditModal('release'); }
+  else if (e.key === 'e') { e.preventDefault(); openEditModal('summary'); }
+  else if (e.key === 'r') { e.preventDefault(); toggleReady(); }
+  else if (e.key === 'd') { e.preventDefault(); openEditModal('done'); }
+  else if (e.key === 'o') { e.preventDefault(); openMrLink(); }
+  else if (e.key === 'y') { e.preventDefault(); copyWorktreePath(); }
+  else if (e.key === 'x') { e.preventDefault(); triggerDelete(); }
+  else if (e.key === 's') { e.preventDefault(); runSync(); }
+  else if (e.key === 'p') { e.preventDefault(); runPullPush(); }
+});
+
+loadInitialState();
+</script>
+</body>
+</html>

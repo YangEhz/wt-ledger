@@ -33,6 +33,8 @@ pub struct Cli {
 pub enum Command {
     /// 启动交互式全屏 TUI 看板（直接运行 wtl 默认进入）
     Ui,
+    /// 启动内嵌本地网页看板（仅监听 127.0.0.1，默认自动打开浏览器）
+    Web(WebArgs),
     /// 初始化台账目录、生成 branches.json / BRANCHES.md 并写入配置
     Init(InitArgs),
     /// 扫描工作区 git 仓与 worktree 并更新台账
@@ -51,6 +53,17 @@ pub enum Command {
     Pull,
     /// 提交并推送 branches.json 与 BRANCHES.md
     Push,
+}
+
+#[derive(Debug, Args)]
+pub struct WebArgs {
+    /// 监听端口（仅绑定 127.0.0.1；0 表示自动分配可用端口）
+    #[arg(long, default_value_t = 0)]
+    pub port: u16,
+
+    /// 启动后不自动打开系统浏览器
+    #[arg(long)]
+    pub no_open: bool,
 }
 
 #[derive(Debug, Args)]

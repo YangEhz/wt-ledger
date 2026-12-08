@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -11,6 +13,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use wt_ledger::git::remove_local_worktree;
 use wt_ledger::model::{load_ledger, Ledger, Status};
+use wt_ledger::web::WebServer;
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_wtl")
@@ -878,6 +881,7 @@ fn test_cli_help_includes_ui_subcommand_and_version() {
     assert!(help.status.success());
     let stdout = String::from_utf8_lossy(&help.stdout);
     assert!(stdout.contains("ui"), "help output missing ui: {stdout}");
+    assert!(stdout.contains("web"), "help output missing web: {stdout}");
     assert!(
         stdout.contains("TUI") || stdout.contains("看板"),
         "help output missing TUI description: {stdout}"
@@ -886,5 +890,229 @@ fn test_cli_help_includes_ui_subcommand_and_version() {
     let ver = run_cli(&["--version"], tmp.path());
     assert!(ver.status.success());
     let ver_out = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_out.contains("0.2.0"), "unexpected version: {ver_out}");
+    assert!(ver_out.contains("0.3.0"), "unexpected version: {ver_out}");
+}
+
+fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect to local web server");
+    let body_bytes = body.unwrap_or("").as_bytes();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(tok) = token {
+        req.push_str(&format!("X-Wtl-Token: {tok}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.write_all(body_bytes).unwrap();
+    stream.flush().unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let raw_str = String::from_utf8_lossy(&raw).into_owned();
+    let (head, resp_body) = raw_str.split_once("\r\n\r\n").expect("valid HTTP response");
+    let status_line = head.lines().next().expect("status line");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("numeric status code");
+    (status_code, resp_body.to_string())
+}
+
+#[test]
+fn test_web_server_api_token_guard_mutations_and_safe_worktree_delete() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("ws");
+    let ledger_dir = tmp.path().join("ledger");
+    let cfg_path = tmp.path().join("config.json");
+
+    let main_repo = root.join("demo");
+    init_git_repo(&main_repo, "feature/main-wt");
+
+    let wt_clean = root.join("demo-wt-clean");
+    git_ok(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/clean-wt",
+            wt_clean.to_str().unwrap(),
+        ],
+    );
+    commit_file(&wt_clean, "clean.txt", "ok", "feat: clean branch");
+
+    let wt_dirty = root.join("demo-wt-dirty");
+    git_ok(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/dirty-wt",
+            wt_dirty.to_str().unwrap(),
+        ],
+    );
+    fs::write(wt_dirty.join("untracked.txt"), "dirty").unwrap();
+
+    // Populate ledger via sync.
+    let sync_out = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            root.to_str().unwrap(),
+            "--machine",
+            "m1",
+        ],
+        tmp.path(),
+    );
+    assert!(
+        sync_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+
+    let server = WebServer::bind(&ledger_dir, &root, "m1", 0)
+        .expect("bind local web server")
+        .spawn_background();
+    let addr = server.addr();
+    let token = server.token().to_string();
+
+    // 1. GET / returns 200 HTML containing the injected session token.
+    let (status, html) = http_request(addr, "GET", "/", None, None);
+    assert_eq!(status, 200);
+    assert!(html.contains("<!doctype html>"));
+    assert!(
+        html.contains(&token),
+        "HTML must contain injected session token"
+    );
+
+    // 2. GET /api/state returns 200 valid JSON with machine, ledger, and audit.
+    let (status, body) = http_request(addr, "GET", "/api/state", None, None);
+    assert_eq!(status, 200);
+    let state_json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(state_json["machine"], "m1");
+    assert_eq!(state_json["ledger"]["entries"].as_array().unwrap().len(), 3);
+    assert!(state_json["audit"]["summary_by_machine"]["m1"].is_object());
+
+    // 3. POST /api/release without token or with wrong token returns 403.
+    let rel_body = r#"{"branch":"feature/clean-wt","release":"2.3.0"}"#;
+    let (status_no_tok, _) = http_request(addr, "POST", "/api/release", None, Some(rel_body));
+    assert_eq!(status_no_tok, 403);
+    let (status_bad_tok, _) = http_request(
+        addr,
+        "POST",
+        "/api/release",
+        Some("wrong-token"),
+        Some(rel_body),
+    );
+    assert_eq!(status_bad_tok, 403);
+
+    // 4. POST /api/release, /api/summary, /api/toggle-ready with valid token persist to disk.
+    let (st_rel, _) = http_request(addr, "POST", "/api/release", Some(&token), Some(rel_body));
+    assert_eq!(st_rel, 200);
+
+    let sum_body = r#"{"branch":"feature/clean-wt","summary":"Web 看板测试摘要"}"#;
+    let (st_sum, _) = http_request(addr, "POST", "/api/summary", Some(&token), Some(sum_body));
+    assert_eq!(st_sum, 200);
+
+    let ready_body = r#"{"branch":"feature/clean-wt"}"#;
+    let (st_rdy, _) = http_request(
+        addr,
+        "POST",
+        "/api/toggle-ready",
+        Some(&token),
+        Some(ready_body),
+    );
+    assert_eq!(st_rdy, 200);
+
+    let ledger_after = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    let entry = ledger_after
+        .entries
+        .iter()
+        .find(|e| e.branch == "feature/clean-wt")
+        .unwrap();
+    assert_eq!(entry.release, "2.3.0");
+    assert_eq!(entry.summary, "Web 看板测试摘要");
+    assert_eq!(entry.status, Status::Ready);
+    assert!(entry.manual_status);
+
+    let md = fs::read_to_string(ledger_dir.join("BRANCHES.md")).unwrap();
+    assert!(md.contains("2.3.0"));
+    assert!(md.contains("Web 看板测试摘要"));
+
+    // 5a. POST /api/delete-worktree rejects main repo.
+    let del_main = r#"{"repo":"demo","branch":"feature/main-wt","machine":"m1","worktree":"demo","dirty":0,"confirmation":"y"}"#;
+    let (st_main, main_err) = http_request(
+        addr,
+        "POST",
+        "/api/delete-worktree",
+        Some(&token),
+        Some(del_main),
+    );
+    assert_eq!(st_main, 400);
+    assert!(main_err.contains("主仓目录禁止"), "unexpected: {main_err}");
+    assert!(main_repo.exists());
+
+    // 5b. POST /api/delete-worktree rejects dirty worktree when confirmation is only "y".
+    let del_dirty_bad = r#"{"repo":"demo","branch":"feature/dirty-wt","machine":"m1","worktree":"demo-wt-dirty","dirty":1,"confirmation":"y"}"#;
+    let (st_dirty_bad, dirty_err) = http_request(
+        addr,
+        "POST",
+        "/api/delete-worktree",
+        Some(&token),
+        Some(del_dirty_bad),
+    );
+    assert_eq!(st_dirty_bad, 400);
+    assert!(dirty_err.contains("DELETE"), "unexpected: {dirty_err}");
+    assert!(wt_dirty.exists());
+
+    // 5c. POST /api/delete-worktree succeeds on dirty worktree with "DELETE".
+    let del_dirty_ok = r#"{"repo":"demo","branch":"feature/dirty-wt","machine":"m1","worktree":"demo-wt-dirty","dirty":1,"confirmation":"DELETE"}"#;
+    let (st_dirty_ok, dirty_ok_body) = http_request(
+        addr,
+        "POST",
+        "/api/delete-worktree",
+        Some(&token),
+        Some(del_dirty_ok),
+    );
+    assert_eq!(st_dirty_ok, 200, "body: {dirty_ok_body}");
+    assert!(!wt_dirty.exists());
+
+    // 5d. POST /api/delete-worktree succeeds on clean worktree with "y".
+    let del_clean_ok = r#"{"repo":"demo","branch":"feature/clean-wt","machine":"m1","worktree":"demo-wt-clean","dirty":0,"confirmation":"y"}"#;
+    let (st_clean_ok, clean_ok_body) = http_request(
+        addr,
+        "POST",
+        "/api/delete-worktree",
+        Some(&token),
+        Some(del_clean_ok),
+    );
+    assert_eq!(st_clean_ok, 200, "body: {clean_ok_body}");
+    assert!(!wt_clean.exists());
+
+    // Verify ledger was auto-resynced after deletion.
+    let final_ledger = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    let clean_entry = final_ledger
+        .entries
+        .iter()
+        .find(|e| e.branch == "feature/clean-wt")
+        .unwrap();
+    assert!(!clean_entry.machines.contains_key("m1"));
+
+    server.stop();
 }

@@ -1,6 +1,6 @@
 [package]
 name = "wt-ledger"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A cross-machine, human- and AI-friendly Git branch and worktree ledger CLI"
 license = "MIT"

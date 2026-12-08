@@ -17,6 +17,7 @@
   - `branches.json`：稳定排序、向后兼容 v1、保留未知字段。
   - `BRANCHES.md`：跨仓同分支聚合为一行、5 列紧凑表格、支持仓名简写（`repo_aliases`）、已发版区 `<details>` 折叠。
 - **交互式全屏 TUI 看板（`wtl` / `wtl ui`）**：不带子命令直接运行 `wtl` 即可进入基于 `ratatui` 的暗色高对比度看板，支持键盘与鼠标点击/滚轮、实时搜索、勾选生成发版清单、以及带强安全守卫的 worktree 二次确认清理。
+- **内嵌本地网页看板（`wtl web`）**：零额外 HTTP 依赖，单二进制内嵌暗色 Tokyo Night 网页界面；仅监听 `127.0.0.1`、每次启动生成随机 `X-Wtl-Token` 防跨站误调，支持全套 lazygit 键盘快捷键与鼠标点选仓卡片、快捷操作按钮及强二次确认删除 worktree。
 - **只读僵尸巡检（`audit`）**：一键盘点各机器 worktree 数量、已合入/归档残留目录、以及超 N 天未提交的僵尸目录，完全只读不改文件。
 
 ## 安装
@@ -59,6 +60,10 @@ wtl done --status merged
 
 # 7. 直接运行 wtl（或 wtl ui）进入全屏交互式 TUI 看板
 wtl
+
+# 8. 或启动内嵌本地网页看板（仅监听 127.0.0.1，默认自动打开浏览器）
+wtl web
+wtl web --port 18080 --no-open
 ```
 
 ## 交互式 TUI 看板
@@ -118,6 +123,7 @@ wtl push
 | 命令 | 说明 |
 | --- | --- |
 | `wtl` / `wtl ui` | 启动全屏交互式 TUI 看板 |
+| `wtl web [--port 0] [--no-open]` | 启动内嵌本地网页看板（仅绑定 `127.0.0.1` + `X-Wtl-Token` 鉴权） |
 | `wtl init [--dir] [--machine] [--root] [--include-repos]` | 初始化台账目录与本机配置 |
 | `wtl sync [--root] [--machine] [--all-repos] [--include-repos] [--include-detached] [--include-default]` | 扫描工作区并更新本机状态 |
 | `wtl set [--repo] [--branch] [--summary] [--release] [--mr] [--status] [--notes] [--worktree] [--machine]` | 写入/更新人工元数据 |
@@ -144,6 +150,7 @@ src/
 ├── render.rs  # 按分支聚合渲染 5 列 BRANCHES.md 与 <details> 折叠区
 ├── audit.rs   # list 过滤表格与只读 audit 巡检报告（Unicode 宽度对齐）
 ├── tui/       # 基于 ratatui + crossterm 的交互式全屏看板（mod / app 状态机 / ui 渲染）
+├── web/       # 零依赖 127.0.0.1 本地 HTTP 服务与内嵌单文件网页看板（mod.rs / index.html）
 └── lib.rs     # 导出公共模块供集成测试使用
 tests/
 └── integration_test.rs  # 基于 tempfile 创建真实 Git 仓与 linked worktree 的端到端测试

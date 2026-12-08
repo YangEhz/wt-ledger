@@ -16,6 +16,7 @@ use crate::tui::app::{
 
 const BG_BASE: Color = Color::Rgb(15, 18, 25);
 const BG_PANEL: Color = Color::Rgb(22, 27, 38);
+const BG_KEYCAP: Color = Color::Rgb(41, 48, 68);
 const BG_SELECTED: Color = Color::Rgb(28, 52, 82);
 const BG_MODAL: Color = Color::Rgb(20, 25, 36);
 const BORDER_DIM: Color = Color::Rgb(62, 72, 92);
@@ -40,7 +41,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         constraints.push(Constraint::Length(3));
     }
     constraints.push(Constraint::Min(5));
-    constraints.push(Constraint::Length(2));
+    constraints.push(Constraint::Length(5));
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -690,6 +691,27 @@ fn render_audit_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
 }
 
+fn keycap_spans(items: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    for (idx, (key, label)) in items.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(
+            format!(" {key} "),
+            Style::default()
+                .fg(COLOR_DIRTY)
+                .bg(BG_KEYCAP)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {label}"),
+            Style::default().fg(FG_PRIMARY),
+        ));
+    }
+    Line::from(spans)
+}
+
 fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     if area.height == 0 {
         return;
@@ -708,21 +730,36 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ))
         }
         None => Line::from(Span::styled(
-            " 提示：点击或按 h/l 切换左右栏，右栏选中仓或 Audit 页可按 x 安全删除 worktree",
+            " 点击或按 h/l 切换左右栏，右栏选中仓或 Audit 页可按 x 安全删除 worktree",
             Style::default().fg(FG_MUTED),
         )),
     };
-    let help_line = Line::from(Span::styled(
-        " j/k移动 h/l切栏 1-3/Tab切页 /搜索 Space勾选 c复制清单 v版本 e摘要 r就绪 d归档 oMR y路径 s同步 p推拉 x删除 q退出",
-        Style::default().fg(FG_MUTED),
-    ));
-    let lines = if area.height >= 2 {
-        vec![toast_line, help_line]
-    } else {
-        vec![toast_line]
-    };
+    let row1 = keycap_spans(&[
+        ("j/k", "移动"),
+        ("h/l", "切栏"),
+        ("Tab", "切页"),
+        ("/", "搜索"),
+        ("Space", "勾选发版"),
+        ("c", "复制清单"),
+        ("v", "定版本"),
+        ("e", "改摘要"),
+    ]);
+    let row2 = keycap_spans(&[
+        ("r", "切 ready"),
+        ("d", "归档"),
+        ("o", "开 MR"),
+        ("y", "复制路径"),
+        ("x", "删除 worktree"),
+        ("s", "同步"),
+        ("p", "推拉"),
+        ("q", "退出"),
+    ]);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER_DIM))
+        .style(Style::default().bg(BG_PANEL));
     frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(BG_PANEL)),
+        Paragraph::new(vec![toast_line, row1, row2]).block(block),
         area,
     );
 }
