@@ -11,7 +11,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 use tempfile::TempDir;
-use wt_ledger::git::remove_local_worktree;
+use wt_ledger::git::{remove_local_worktree, resolve_worktree_abs};
 use wt_ledger::model::{load_ledger, Ledger, Status};
 use wt_ledger::web::WebServer;
 
@@ -1247,4 +1247,62 @@ fn test_web_server_reopen_and_undo_endpoints() {
     assert_eq!(st_undo_3, 400);
 
     server.stop();
+}
+
+#[test]
+fn test_nested_worktree_uses_forward_slashes_and_resolves_for_removal() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("ws");
+    let ledger_dir = tmp.path().join("ledger");
+    let cfg_path = tmp.path().join("config.json");
+
+    let main_repo = root.join("demo");
+    init_git_repo(&main_repo, "main");
+    let wt_nested = root.join("worktrees").join("demo-nested");
+    fs::create_dir_all(wt_nested.parent().unwrap()).unwrap();
+    git_ok(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/nested-wt",
+            wt_nested.to_str().unwrap(),
+        ],
+    );
+
+    let sync_out = run_cli(
+        &[
+            "--dir",
+            ledger_dir.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "sync",
+            "--root",
+            root.to_str().unwrap(),
+            "--machine",
+            "m1",
+        ],
+        tmp.path(),
+    );
+    assert!(
+        sync_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+
+    let ledger = load_ledger(&ledger_dir.join("branches.json")).unwrap();
+    let entry = ledger
+        .entries
+        .iter()
+        .find(|e| e.branch == "feature/nested-wt")
+        .unwrap();
+    let wt_rel = &entry.machines["m1"].worktree;
+    assert_eq!(wt_rel, "worktrees/demo-nested");
+    assert!(!wt_rel.contains('\\'));
+
+    let wt_abs = resolve_worktree_abs(&root, wt_rel);
+    assert!(wt_abs.exists());
+    remove_local_worktree("m1", "m1", false, &wt_abs, false).unwrap();
+    assert!(!wt_nested.exists());
 }

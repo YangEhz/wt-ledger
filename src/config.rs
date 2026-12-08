@@ -21,17 +21,50 @@ pub struct AppConfig {
     pub workspace_root: Option<PathBuf>,
 }
 
-/// Default config path: `$XDG_CONFIG_HOME/wt-ledger/config.json` or `~/.config/wt-ledger/config.json`.
+/// Default config path:
+/// - Windows: `%APPDATA%\wt-ledger\config.json` > `%USERPROFILE%\.config\wt-ledger\config.json`
+/// - Unix: `$XDG_CONFIG_HOME/wt-ledger/config.json` > `$HOME/.config/wt-ledger/config.json`
 pub fn default_config_path() -> Result<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return Ok(PathBuf::from(xdg).join("wt-ledger").join("config.json"));
+    default_config_path_with(
+        cfg!(target_os = "windows"),
+        non_empty_env("APPDATA").as_deref(),
+        non_empty_env("USERPROFILE").as_deref(),
+        non_empty_env("XDG_CONFIG_HOME").as_deref(),
+        non_empty_env("HOME").as_deref(),
+    )
+}
+
+fn default_config_path_with(
+    is_windows: bool,
+    appdata: Option<&str>,
+    userprofile: Option<&str>,
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+) -> Result<PathBuf> {
+    let clean = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    if is_windows {
+        if let Some(dir) = clean(appdata) {
+            return Ok(dir.join("wt-ledger").join("config.json"));
         }
+        if let Some(profile) = clean(userprofile).or_else(|| clean(home)) {
+            return Ok(profile
+                .join(".config")
+                .join("wt-ledger")
+                .join("config.json"));
+        }
+        anyhow::bail!("cannot determine config directory from APPDATA or USERPROFILE");
     }
-    let home = env::var("HOME")
-        .or_else(|_| env::var("USERPROFILE"))
+    if let Some(xdg) = clean(xdg_config_home) {
+        return Ok(xdg.join("wt-ledger").join("config.json"));
+    }
+    let home_dir = clean(home)
+        .or_else(|| clean(userprofile))
         .context("cannot determine home directory from HOME or USERPROFILE")?;
-    Ok(PathBuf::from(home)
+    Ok(home_dir
         .join(".config")
         .join("wt-ledger")
         .join("config.json"))
@@ -85,6 +118,7 @@ pub fn detect_hostname() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| non_empty_env("HOSTNAME"))
+        .or_else(|| non_empty_env("COMPUTERNAME"))
         .unwrap_or_else(|| "unknown".to_string());
     strip_local_suffix(&raw)
 }
@@ -144,17 +178,17 @@ pub fn resolve_workspace_root(
     cwd: &Path,
 ) -> PathBuf {
     if let Some(root) = cli_root {
-        return root.to_path_buf();
+        return crate::git::strip_windows_verbatim(root);
     }
     if let Some(cfg_root) = &cfg.workspace_root {
-        return cfg_root.clone();
+        return crate::git::strip_windows_verbatim(cfg_root);
     }
-    let resolved_ledger = fs::canonicalize(ledger_dir).unwrap_or_else(|_| ledger_dir.to_path_buf());
+    let resolved_ledger = crate::git::canonicalize_clean(ledger_dir);
     resolved_ledger
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| cwd.to_path_buf())
+        .unwrap_or_else(|| crate::git::strip_windows_verbatim(cwd))
 }
 
 #[cfg(test)]
@@ -166,6 +200,62 @@ mod tests {
         assert_eq!(strip_local_suffix("dev-mac.local"), "dev-mac");
         assert_eq!(strip_local_suffix("dev-mac.LOCAL"), "dev-mac");
         assert_eq!(strip_local_suffix("dev-box"), "dev-box");
+    }
+
+    #[test]
+    fn default_config_path_prefers_windows_appdata_then_userprofile() {
+        let with_appdata = default_config_path_with(
+            true,
+            Some(r"C:\Users\dev\AppData\Roaming"),
+            Some(r"C:\Users\dev"),
+            Some("/ignored/xdg"),
+            Some("/ignored/home"),
+        )
+        .unwrap();
+        assert_eq!(
+            with_appdata,
+            PathBuf::from(r"C:\Users\dev\AppData\Roaming")
+                .join("wt-ledger")
+                .join("config.json")
+        );
+
+        let without_appdata =
+            default_config_path_with(true, Some("  "), Some(r"C:\Users\dev"), None, None).unwrap();
+        assert_eq!(
+            without_appdata,
+            PathBuf::from(r"C:\Users\dev")
+                .join(".config")
+                .join("wt-ledger")
+                .join("config.json")
+        );
+    }
+
+    #[test]
+    fn default_config_path_prefers_unix_xdg_then_home() {
+        let with_xdg = default_config_path_with(
+            false,
+            Some(r"C:\ignored"),
+            None,
+            Some("/tmp/xdg"),
+            Some("/home/dev"),
+        )
+        .unwrap();
+        assert_eq!(
+            with_xdg,
+            PathBuf::from("/tmp/xdg")
+                .join("wt-ledger")
+                .join("config.json")
+        );
+
+        let without_xdg =
+            default_config_path_with(false, None, None, None, Some("/home/dev")).unwrap();
+        assert_eq!(
+            without_xdg,
+            PathBuf::from("/home/dev")
+                .join(".config")
+                .join("wt-ledger")
+                .join("config.json")
+        );
     }
 
     #[test]

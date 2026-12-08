@@ -221,12 +221,27 @@ fn run_pull_push(app: &mut App, ledger_dir: &Path) -> Result<bool> {
     git_push(ledger_dir)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn encode_utf16_le_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
 fn copy_to_clipboard(text: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        pipe_to_command("pbcopy", &[], text)
+        pipe_to_command("pbcopy", &[], text.as_bytes())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let utf16 = encode_utf16_le_with_bom(text);
+        pipe_to_command("clip", &[], &utf16)
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let candidates: &[(&str, &[&str])] = &[
             ("wl-copy", &[]),
@@ -234,7 +249,7 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
             ("xsel", &["--clipboard", "--input"]),
         ];
         for (cmd, args) in candidates {
-            if pipe_to_command(cmd, args, text).is_ok() {
+            if pipe_to_command(cmd, args, text.as_bytes()).is_ok() {
                 return Ok(());
             }
         }
@@ -242,7 +257,7 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
     }
 }
 
-fn pipe_to_command(cmd: &str, args: &[&str], input: &str) -> Result<()> {
+fn pipe_to_command(cmd: &str, args: &[&str], input: &[u8]) -> Result<()> {
     let mut child = Command::new(cmd)
         .args(args)
         .stdin(Stdio::piped())
@@ -251,7 +266,7 @@ fn pipe_to_command(cmd: &str, args: &[&str], input: &str) -> Result<()> {
         .spawn()
         .with_context(|| format!("failed to spawn {cmd}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes())?;
+        stdin.write_all(input)?;
     }
     let status = child.wait()?;
     if !status.success() {
@@ -261,13 +276,16 @@ fn pipe_to_command(cmd: &str, args: &[&str], input: &str) -> Result<()> {
 }
 
 fn open_in_browser(url: &str) -> Result<()> {
+    let safe_url = crate::web::validate_http_url(url)?;
     #[cfg(target_os = "macos")]
-    let cmd = "open";
-    #[cfg(not(target_os = "macos"))]
-    let cmd = "xdg-open";
+    let (cmd, args): (&str, Vec<&str>) = ("open", vec![safe_url]);
+    #[cfg(target_os = "windows")]
+    let (cmd, args): (&str, Vec<&str>) = ("cmd", vec!["/C", "start", "", safe_url]);
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let (cmd, args): (&str, Vec<&str>) = ("xdg-open", vec![safe_url]);
 
     let status = Command::new(cmd)
-        .arg(url)
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -277,4 +295,19 @@ fn open_in_browser(url: &str) -> Result<()> {
         bail!("{cmd} exited with status {status}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_utf16_le_with_bom_encodes_ascii_and_unicode() {
+        let encoded = encode_utf16_le_with_bom("hi台");
+        // BOM (FF FE), 'h' (68 00), 'i' (69 00), '台' U+53F0 -> F0 53
+        assert_eq!(
+            encoded,
+            vec![0xFF, 0xFE, 0x68, 0x00, 0x69, 0x00, 0xF0, 0x53]
+        );
+    }
 }

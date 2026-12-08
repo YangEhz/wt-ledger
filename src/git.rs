@@ -235,6 +235,33 @@ pub fn detect_merge_and_release(wt_path: &Path, head_sha: &str) -> (bool, String
     (false, String::new())
 }
 
+/// Strip Windows `\\?\` (or `\\?\UNC\`) verbatim prefix if present.
+pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Canonicalize `path` (falling back to `path.to_path_buf()`) and strip any `\\?\` prefix.
+pub fn canonicalize_clean(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim(&resolved)
+}
+
+fn has_prefix(comps: &[Component<'_>]) -> bool {
+    matches!(comps.first(), Some(Component::Prefix(_)))
+}
+
 /// Compute a relative path from `base` to `target` without external crates.
 fn diff_paths(target: &Path, base: &Path) -> PathBuf {
     let target_comps: Vec<Component<'_>> = target.components().collect();
@@ -244,6 +271,9 @@ fn diff_paths(target: &Path, base: &Path) -> PathBuf {
         .zip(base_comps.iter())
         .take_while(|(a, b)| a == b)
         .count();
+    if common_len == 0 && has_prefix(&target_comps) && has_prefix(&base_comps) {
+        return target.to_path_buf();
+    }
     let mut result = PathBuf::new();
     for _ in common_len..base_comps.len() {
         result.push("..");
@@ -258,15 +288,19 @@ fn diff_paths(target: &Path, base: &Path) -> PathBuf {
     }
 }
 
-/// Format `wt_path` relative to `root`.
+fn normalize_slashes(raw: &str) -> String {
+    raw.replace('\\', "/")
+}
+
+/// Format `wt_path` relative to `root` using `/` separators for cross-platform `branches.json`.
 pub fn relative_worktree_path(wt_path: &Path, root: &Path) -> String {
-    let wt_res = fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
-    let root_res = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let wt_res = canonicalize_clean(wt_path);
+    let root_res = canonicalize_clean(root);
     let rel = wt_res
         .strip_prefix(&root_res)
         .map(Path::to_path_buf)
         .unwrap_or_else(|_| diff_paths(&wt_res, &root_res));
-    rel.to_string_lossy().into_owned()
+    normalize_slashes(&rel.to_string_lossy())
 }
 
 /// Extract display branch name (or `detached@<short_sha>`) from a porcelain block.
@@ -308,14 +342,14 @@ fn scan_repo_worktrees(
     let Some(first) = blocks.first().filter(|b| !b.path.is_empty()) else {
         return Vec::new();
     };
-    let main_path = fs::canonicalize(&first.path).unwrap_or_else(|_| PathBuf::from(&first.path));
+    let main_path = canonicalize_clean(Path::new(&first.path));
     let is_repo_tool = main_path.components().any(|c| c.as_os_str() == ".repo")
         || main_path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.ends_with(".git"));
     let dedup_key = if is_repo_tool {
-        fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf())
+        canonicalize_clean(repo_dir)
     } else {
         main_path.clone()
     };
@@ -376,9 +410,8 @@ fn collect_block_items(
             continue;
         };
         let (merged_auto, released_in) = detect_merge_and_release(&wt_path, &block.head);
-        let wt_canon = fs::canonicalize(&wt_path).unwrap_or_else(|_| wt_path.clone());
-        let main_canon =
-            fs::canonicalize(main_wt_path).unwrap_or_else(|_| main_wt_path.to_path_buf());
+        let wt_canon = canonicalize_clean(&wt_path);
+        let main_canon = canonicalize_clean(main_wt_path);
         discovered.push(DiscoveredWorktree {
             repo: repo_name.to_string(),
             branch,
@@ -402,12 +435,15 @@ pub fn scan_root_worktrees(
     allowed_repos: Option<&HashSet<String>>,
     include_detached: bool,
 ) -> Result<Vec<DiscoveredWorktree>> {
-    if !root.is_dir() {
-        bail!("工作区根目录不存在或不是目录：{}", root.display());
+    let root_clean = strip_windows_verbatim(root);
+    if !root_clean.is_dir() {
+        bail!("工作区根目录不存在或不是目录：{}", root_clean.display());
     }
-    let ledger_canon = fs::canonicalize(ledger_dir).ok();
-    let mut children: Vec<PathBuf> = fs::read_dir(root)
-        .with_context(|| format!("failed to list workspace root: {}", root.display()))?
+    let ledger_canon = fs::canonicalize(ledger_dir)
+        .ok()
+        .map(|p| strip_windows_verbatim(&p));
+    let mut children: Vec<PathBuf> = fs::read_dir(&root_clean)
+        .with_context(|| format!("failed to list workspace root: {}", root_clean.display()))?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .collect();
     children.sort();
@@ -418,14 +454,17 @@ pub fn scan_root_worktrees(
         if !child.is_dir() || !child.join(".git").exists() {
             continue;
         }
-        if let (Some(lc), Ok(cc)) = (&ledger_canon, fs::canonicalize(&child)) {
+        if let (Some(lc), Ok(cc)) = (
+            &ledger_canon,
+            fs::canonicalize(&child).map(|p| strip_windows_verbatim(&p)),
+        ) {
             if lc == &cc {
                 continue;
             }
         }
         discovered.extend(scan_repo_worktrees(
             &child,
-            root,
+            &root_clean,
             &mut seen_main_repos,
             allowed_repos,
             include_detached,
@@ -442,7 +481,7 @@ pub fn detect_cwd_repo_branch(cwd: &Path) -> (Option<String>, Option<String>) {
     }
     let blocks = parse_worktree_porcelain(&wt_res.stdout);
     let repo = blocks.first().filter(|b| !b.path.is_empty()).and_then(|b| {
-        let p = fs::canonicalize(&b.path).unwrap_or_else(|_| PathBuf::from(&b.path));
+        let p = canonicalize_clean(Path::new(&b.path));
         p.file_name().and_then(|n| n.to_str()).map(String::from)
     });
     let br_res = run_git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
@@ -551,14 +590,35 @@ pub fn git_push(repo_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+fn is_absolute_cross_platform(raw: &str) -> bool {
+    if Path::new(raw).is_absolute() || raw.starts_with(r"\\") {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
 /// Resolve a ledger `worktree` field (relative to `workspace_root` or absolute) into an absolute path.
 pub fn resolve_worktree_abs(workspace_root: &Path, worktree_rel: &str) -> PathBuf {
-    let p = Path::new(worktree_rel);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        workspace_root.join(p)
+    let trimmed = worktree_rel.trim();
+    if is_absolute_cross_platform(trimmed) {
+        let cleaned = strip_windows_verbatim(Path::new(trimmed));
+        if cfg!(windows) {
+            return cleaned.components().collect();
+        }
+        return cleaned;
     }
+    let mut out = strip_windows_verbatim(workspace_root);
+    for part in trimmed.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        out.push(part);
+    }
+    out
 }
 
 /// Validate safety invariants before removing a local linked worktree.
@@ -598,9 +658,9 @@ pub fn remove_local_worktree(
     let Some(main_block) = blocks.first().filter(|b| !b.path.is_empty()) else {
         bail!("无法定位 worktree 所属主仓路径");
     };
-    let main_repo_dir = PathBuf::from(&main_block.path);
-    let wt_canon = fs::canonicalize(wt_abs).unwrap_or_else(|_| wt_abs.to_path_buf());
-    let main_canon = fs::canonicalize(&main_repo_dir).unwrap_or_else(|_| main_repo_dir.clone());
+    let main_repo_dir = strip_windows_verbatim(Path::new(&main_block.path));
+    let wt_canon = canonicalize_clean(wt_abs);
+    let main_canon = canonicalize_clean(&main_repo_dir);
     if wt_canon == main_canon {
         bail!("主仓目录禁止通过 worktree remove 删除");
     }
@@ -621,6 +681,60 @@ pub fn remove_local_worktree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_windows_verbatim_handles_drive_unc_and_regular_paths() {
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\C:\Users\dev\repo")),
+            PathBuf::from(r"C:\Users\dev\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"C:\Users\dev\repo")),
+            PathBuf::from(r"C:\Users\dev\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new("/Users/dev/repo")),
+            PathBuf::from("/Users/dev/repo")
+        );
+    }
+
+    #[test]
+    fn normalize_slashes_converts_backslashes_to_forward_slashes() {
+        assert_eq!(
+            normalize_slashes(r"worktrees\demo\feat"),
+            "worktrees/demo/feat"
+        );
+        assert_eq!(normalize_slashes("demo/feat"), "demo/feat");
+    }
+
+    #[test]
+    fn resolve_worktree_abs_handles_relative_forward_slashes_and_windows_paths() {
+        let root = Path::new("/tmp/ws");
+        assert_eq!(
+            resolve_worktree_abs(root, "sub/demo-wt"),
+            PathBuf::from("/tmp/ws").join("sub").join("demo-wt")
+        );
+        assert_eq!(
+            resolve_worktree_abs(root, r"sub\demo-wt"),
+            PathBuf::from("/tmp/ws").join("sub").join("demo-wt")
+        );
+        assert_eq!(
+            resolve_worktree_abs(root, r"C:\Users\dev\demo-wt"),
+            PathBuf::from(r"C:\Users\dev\demo-wt")
+        );
+        assert_eq!(
+            resolve_worktree_abs(root, r"\\?\D:\work\demo-wt"),
+            PathBuf::from(r"D:\work\demo-wt")
+        );
+        assert_eq!(
+            resolve_worktree_abs(Path::new(r"\\?\C:\ws"), "demo-wt"),
+            PathBuf::from(r"C:\ws").join("demo-wt")
+        );
+    }
 
     #[test]
     fn validate_delete_rejects_main_remote_and_missing() {

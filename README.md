@@ -22,13 +22,23 @@
 
 ## 安装
 
-### 方式一：一键脚本（macOS / Linux）
+### 方式一：一键脚本
+
+**macOS / Linux（bash）：**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/YangEhz/wt-ledger/main/install.sh | bash
 ```
 
 默认安装到 `~/.local/bin/wtl`（可通过 `WT_LEDGER_INSTALL_DIR` 覆盖）。
+
+**Windows（PowerShell）：**
+
+```powershell
+irm https://raw.githubusercontent.com/YangEhz/wt-ledger/main/install.ps1 | iex
+```
+
+默认安装到 `%LOCALAPPDATA%\wt-ledger\bin\wtl.exe`（可通过 `$env:WT_LEDGER_INSTALL_DIR` 覆盖），如不在用户 `PATH` 中会自动追加，重开终端后生效。
 
 ### 方式二：从源码安装（Cargo）
 

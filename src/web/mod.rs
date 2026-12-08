@@ -2,8 +2,9 @@
 // OUTPUT: 仅监听 127.0.0.1 的内嵌本地 Web 看板服务、带 X-Wtl-Token 校验的 REST API 与状态响应。
 // POS: `wtl web` 本地网页看板后端服务层，零外部 HTTP 依赖、复用 git/sync/audit 核心逻辑。
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::hash::BuildHasher;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -13,13 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{build_audit_report, AuditReport};
 use crate::git::{
-    get_dirty_count, git_pull, git_push, remove_local_worktree, resolve_worktree_abs,
-    scan_root_worktrees, validate_worktree_delete,
+    canonicalize_clean, get_dirty_count, git_pull, git_push, remove_local_worktree,
+    resolve_worktree_abs, scan_root_worktrees, validate_worktree_delete,
 };
 use crate::model::{load_ledger, now_iso, save_ledger, DoneStatus, Ledger, Status};
 use crate::sync::{apply_sync, resolve_allowed_repos};
@@ -171,13 +172,51 @@ pub fn run_web(
     server.serve()
 }
 
+fn is_safe_url_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            ':' | '/' | '.' | '-' | '_' | '~' | '?' | '=' | '#' | '@' | '+' | ',' | '[' | ']'
+        )
+}
+
+/// Validate that `url` is a safe `http://` or `https://` URL without shell metacharacters.
+pub(crate) fn validate_http_url(url: &str) -> Result<&str> {
+    let trimmed = url.trim();
+    let after_scheme = if trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[8..]
+    } else {
+        bail!("仅支持 http:// 或 https:// 链接");
+    };
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        bail!("无效的 URL：{trimmed}");
+    }
+    if !trimmed.chars().all(is_safe_url_char) {
+        bail!("URL 包含不安全或不支持的字符");
+    }
+    Ok(trimmed)
+}
+
 fn open_browser(url: &str) {
+    let Ok(safe_url) = validate_http_url(url) else {
+        return;
+    };
     #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(url).spawn();
-    #[cfg(target_os = "linux")]
-    let _ = Command::new("xdg-open").arg(url).spawn();
+    let _ = Command::new("open").arg(safe_url).spawn();
     #[cfg(target_os = "windows")]
-    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    let _ = Command::new("cmd")
+        .args(["/C", "start", "", safe_url])
+        .spawn();
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let _ = Command::new("xdg-open").arg(safe_url).spawn();
 }
 
 fn serve_loop(listener: TcpListener, ctx: Arc<WebContext>, stop: Arc<AtomicBool>) {
@@ -200,9 +239,12 @@ fn serve_loop(listener: TcpListener, ctx: Arc<WebContext>, stop: Arc<AtomicBool>
 
 fn generate_session_token() -> String {
     let mut bytes = [0u8; 32];
-    let filled = File::open("/dev/urandom")
+    #[cfg(unix)]
+    let filled = std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
         .is_ok();
+    #[cfg(not(unix))]
+    let filled = false;
     if !filled {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -214,9 +256,10 @@ fn generate_session_token() -> String {
             ^ ((nanos >> 64) as u64).rotate_left(17)
             ^ pid.rotate_left(31)
             ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        for i in 0..4 {
-            state = splitmix64(state);
-            bytes[i * 8..(i + 1) * 8].copy_from_slice(&state.to_le_bytes());
+        for i in 0..4u64 {
+            let os_mixed = RandomState::new().hash_one(i);
+            state = splitmix64(state ^ os_mixed);
+            bytes[(i as usize) * 8..((i as usize) + 1) * 8].copy_from_slice(&state.to_le_bytes());
         }
     }
     let mut hex = String::with_capacity(64);
@@ -508,9 +551,8 @@ fn data_path(ctx: &WebContext) -> PathBuf {
 fn build_state_payload(ctx: &WebContext) -> Result<StatePayload> {
     let ledger = load_ledger(&data_path(ctx))?;
     let audit = build_audit_report(&ledger, DEFAULT_AUDIT_STALE_DAYS, None, false, None)?;
-    let ws_canon =
-        fs::canonicalize(&ctx.workspace_root).unwrap_or_else(|_| ctx.workspace_root.clone());
-    let ld_canon = fs::canonicalize(&ctx.ledger_dir).unwrap_or_else(|_| ctx.ledger_dir.clone());
+    let ws_canon = canonicalize_clean(&ctx.workspace_root);
+    let ld_canon = canonicalize_clean(&ctx.ledger_dir);
     Ok(StatePayload {
         machine: ctx.machine.clone(),
         workspace_root: ws_canon.to_string_lossy().into_owned(),
@@ -944,6 +986,24 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn validate_http_url_accepts_safe_urls_and_rejects_shell_injection() {
+        assert_eq!(
+            validate_http_url("http://127.0.0.1:18080").unwrap(),
+            "http://127.0.0.1:18080"
+        );
+        assert_eq!(
+            validate_http_url("https://github.com/YangEhz/wt-ledger/pull/1#issue").unwrap(),
+            "https://github.com/YangEhz/wt-ledger/pull/1#issue"
+        );
+        assert!(validate_http_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_http_url("javascript:alert(1)").is_err());
+        assert!(validate_http_url("https://example.com/mr/1&calc.exe").is_err());
+        assert!(validate_http_url("https://example.com/mr/1\" && calc").is_err());
+        assert!(validate_http_url("https://example.com/%TEMP%").is_err());
+        assert!(validate_http_url("https://").is_err());
+    }
 
     #[test]
     fn generates_unique_64_hex_session_tokens() {

@@ -22,6 +22,8 @@ jobs:
             target: x86_64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -30,7 +32,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package tarball and checksum
+      - name: Package tarball and checksum (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -45,12 +48,25 @@ jobs:
           else
             shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
           fi
+      - name: Package zip and checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'dist'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/wtl.exe" "$stage/wtl.exe"
+          Copy-Item 'LICENSE', 'README.md' $stage
+          $archive = "wt-ledger-${{ matrix.target }}.zip"
+          Compress-Archive -Path "$stage/wtl.exe", "$stage/LICENSE", "$stage/README.md" -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          Set-Content -Path "$archive.sha256" -Value "$hash  $archive" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
           path: |
-            wt-ledger-*.tar.gz
-            wt-ledger-*.tar.gz.sha256
+            wt-ledger-*.tar.gz*
+            wt-ledger-*.zip*
 
   publish:
     name: Publish GitHub Release
