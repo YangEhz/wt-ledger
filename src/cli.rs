@@ -11,7 +11,7 @@ use crate::model::{DoneStatus, Status};
 /// Cross-machine, human- and AI-friendly Git branch & worktree ledger.
 #[derive(Debug, Parser)]
 #[command(
-    name = "wt-ledger",
+    name = "wtl",
     version,
     about = "跨机器、人机双友好的 Git 分支与 Worktree 台账工具"
 )]

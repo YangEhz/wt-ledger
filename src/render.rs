@@ -290,7 +290,7 @@ pub fn render_markdown(ledger: &Ledger) -> String {
     let mut lines = vec![
         "# 分支与 Worktree 台账".to_string(),
         String::new(),
-        "> 自动生成，请勿手改；修改请用 `wt-ledger` 或编辑 `branches.json` 后运行 `wt-ledger render`"
+        "> 自动生成，请勿手改；修改请用 `wtl` 或编辑 `branches.json` 后运行 `wtl render`"
             .to_string(),
         String::new(),
         format!("- 最后更新：{updated_at}"),

@@ -36,10 +36,10 @@ jobs:
           set -euo pipefail
           STAGE="dist"
           mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/wt-ledger" "$STAGE/"
+          cp "target/${{ matrix.target }}/release/wtl" "$STAGE/"
           cp LICENSE README.md "$STAGE/"
           ARCHIVE="wt-ledger-${{ matrix.target }}.tar.gz"
-          tar -czf "$ARCHIVE" -C "$STAGE" wt-ledger LICENSE README.md
+          tar -czf "$ARCHIVE" -C "$STAGE" wtl LICENSE README.md
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
           else

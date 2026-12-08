@@ -26,7 +26,7 @@
 curl -fsSL https://raw.githubusercontent.com/YangEhz/wt-ledger/main/install.sh | bash
 ```
 
-默认安装到 `~/.local/bin/wt-ledger`（可通过 `WT_LEDGER_INSTALL_DIR` 覆盖）。
+默认安装到 `~/.local/bin/wtl`（可通过 `WT_LEDGER_INSTALL_DIR` 覆盖）。
 
 ### 方式二：从源码安装（Cargo）
 
@@ -38,23 +38,23 @@ cargo install --git https://github.com/YangEhz/wt-ledger
 
 ```bash
 # 1. 初始化台账目录与本机配置（写入 ~/.config/wt-ledger/config.json）
-wt-ledger init --dir ~/projects/branch-ledger --root ~/projects --machine laptop
+wtl init --dir ~/projects/branch-ledger --root ~/projects --machine laptop
 
 # 2. 扫描工作区下所有 Git 仓与 worktree
-wt-ledger sync
+wtl sync
 
 # 3. 给当前目录所在分支补充摘要、目标版本与 MR 链接（自动探测 repo/branch）
-wt-ledger set --summary "重构登录状态机" --release 2.1.0 --mr https://example.com/mr/128
+wtl set --summary "重构登录状态机" --release 2.1.0 --mr https://example.com/mr/128
 
 # 4. 按条件查询（支持 --json 供脚本/Agent 消费）
-wt-ledger list --release 2.1.0
-wt-ledger list --status active --json
+wtl list --release 2.1.0
+wtl list --status active --json
 
 # 5. 只读巡检僵尸与已合入残留 worktree
-wt-ledger audit --stale-days 14
+wtl audit --stale-days 14
 
 # 6. 分支合入或废弃后收尾
-wt-ledger done --status merged
+wtl done --status merged
 ```
 
 ## 多机同步
@@ -67,9 +67,9 @@ git init
 git remote add origin <your-private-ledger-repo-url>
 
 # 每次在任意机器写入前拉取、写入后推送
-wt-ledger pull
-wt-ledger sync
-wt-ledger push
+wtl pull
+wtl sync
+wtl push
 ```
 
 ### 配置与优先级
@@ -83,21 +83,21 @@ wt-ledger push
 可以将下面这段简短规则放进你的 `CLAUDE.md` / `AGENTS.md`，让 AI 编程助手在开分支、提 PR/MR、定版本或合入收尾时自动维护台账：
 
 ```markdown
-- 分支与 Worktree 台账：新开非主干分支/worktree、提 MR/PR、定目标发版版本或合入收尾时，顺手用 `wt-ledger set`（或 `done` / `sync`）更新台账；若台账仓配置了远端 `origin`，写入前 `wt-ledger pull`、写入后 `wt-ledger push` 以同步多台机器。
+- 分支与 Worktree 台账：新开非主干分支/worktree、提 MR/PR、定目标发版版本或合入收尾时，顺手用 `wtl set`（或 `done` / `sync`）更新台账；若台账仓配置了远端 `origin`，写入前 `wtl pull`、写入后 `wtl push` 以同步多台机器。
 ```
 
 ## 命令参考
 
 | 命令 | 说明 |
 | --- | --- |
-| `wt-ledger init [--dir] [--machine] [--root] [--include-repos]` | 初始化台账目录与本机配置 |
-| `wt-ledger sync [--root] [--machine] [--all-repos] [--include-repos] [--include-detached] [--include-default]` | 扫描工作区并更新本机状态 |
-| `wt-ledger set [--repo] [--branch] [--summary] [--release] [--mr] [--status] [--notes] [--worktree] [--machine]` | 写入/更新人工元数据 |
-| `wt-ledger done [--repo] [--branch] [--status merged\|archived]` | 标记分支结束状态 |
-| `wt-ledger list [--release] [--status] [--repo] [--machine] [--json]` | 按条件过滤查询台账 |
-| `wt-ledger audit [--stale-days 14] [--machine] [--include-main] [--json]` | 只读巡检残留与僵尸 worktree |
-| `wt-ledger render` | 仅从 `branches.json` 重新生成 `BRANCHES.md` |
-| `wt-ledger pull` / `wt-ledger push` | 与台账远端 `origin` 同步 |
+| `wtl init [--dir] [--machine] [--root] [--include-repos]` | 初始化台账目录与本机配置 |
+| `wtl sync [--root] [--machine] [--all-repos] [--include-repos] [--include-detached] [--include-default]` | 扫描工作区并更新本机状态 |
+| `wtl set [--repo] [--branch] [--summary] [--release] [--mr] [--status] [--notes] [--worktree] [--machine]` | 写入/更新人工元数据 |
+| `wtl done [--repo] [--branch] [--status merged\|archived]` | 标记分支结束状态 |
+| `wtl list [--release] [--status] [--repo] [--machine] [--json]` | 按条件过滤查询台账 |
+| `wtl audit [--stale-days 14] [--machine] [--include-main] [--json]` | 只读巡检残留与僵尸 worktree |
+| `wtl render` | 仅从 `branches.json` 重新生成 `BRANCHES.md` |
+| `wtl pull` / `wtl push` | 与台账远端 `origin` 同步 |
 
 全局参数：`--dir <PATH>`、`--config <PATH>`。
 

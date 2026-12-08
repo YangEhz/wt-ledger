@@ -76,9 +76,9 @@ main() {
 
   tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir"
   mkdir -p "$INSTALL_DIR"
-  install -m 755 "${tmp_dir}/wt-ledger" "${INSTALL_DIR}/wt-ledger"
+  install -m 755 "${tmp_dir}/wtl" "${INSTALL_DIR}/wtl"
 
-  echo "Installed wt-ledger to ${INSTALL_DIR}/wt-ledger"
+  echo "Installed wtl to ${INSTALL_DIR}/wtl"
   case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)

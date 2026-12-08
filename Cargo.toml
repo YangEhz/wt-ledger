@@ -9,6 +9,10 @@ readme = "README.md"
 keywords = ["git", "worktree", "branch", "cli", "ledger"]
 categories = ["command-line-utilities", "development-tools"]
 
+[[bin]]
+name = "wtl"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", features = ["clock"] }

@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use wt_ledger::model::{load_ledger, Ledger, Status};
 
 fn bin_path() -> &'static str {
-    env!("CARGO_BIN_EXE_wt-ledger")
+    env!("CARGO_BIN_EXE_wtl")
 }
 
 fn run_cli(args: &[&str], cwd: &Path) -> Output {
