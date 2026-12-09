@@ -20,6 +20,7 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
+use crate::config::{load_config, save_config};
 use crate::git::{git_pull, git_push, remove_local_worktree, scan_root_worktrees};
 use crate::model::{load_ledger, now_iso, save_ledger};
 use crate::sync::{apply_sync, resolve_allowed_repos};
@@ -82,6 +83,12 @@ pub fn run_tui(
     let update_handle = spawn_background_update(config_path.to_path_buf());
     sync_update_notice(&mut app, &update_handle);
 
+    if let Ok(cfg) = load_config(Some(config_path)) {
+        if !cfg.onboarding_seen {
+            app.open_onboarding();
+        }
+    }
+
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal_raw();
@@ -94,6 +101,7 @@ pub fn run_tui(
         &mut app,
         ledger_dir,
         workspace_root,
+        config_path,
         &update_handle,
     );
     drop(guard);
@@ -113,6 +121,7 @@ fn event_loop(
     app: &mut App,
     ledger_dir: &Path,
     workspace_root: &Path,
+    config_path: &Path,
     update_handle: &Arc<Mutex<UpdateNotice>>,
 ) -> Result<()> {
     loop {
@@ -132,15 +141,29 @@ fn event_loop(
             if matches!(eff, AppEffect::Quit) {
                 break;
             }
-            execute_effect(eff, app, ledger_dir, workspace_root);
+            execute_effect(eff, app, ledger_dir, workspace_root, config_path);
         }
     }
     Ok(())
 }
 
-fn execute_effect(effect: AppEffect, app: &mut App, ledger_dir: &Path, workspace_root: &Path) {
+fn execute_effect(
+    effect: AppEffect,
+    app: &mut App,
+    ledger_dir: &Path,
+    workspace_root: &Path,
+    config_path: &Path,
+) {
     match effect {
         AppEffect::Quit => {}
+        AppEffect::MarkOnboardingSeen => {
+            if let Ok(mut cfg) = load_config(Some(config_path)) {
+                if !cfg.onboarding_seen {
+                    cfg.onboarding_seen = true;
+                    let _ = save_config(Some(config_path), &cfg);
+                }
+            }
+        }
         AppEffect::CopyToClipboard { text, success_msg } => match copy_to_clipboard(&text) {
             Ok(()) => app.set_toast(ToastLevel::Success, success_msg),
             Err(err) => app.set_toast(ToastLevel::Error, format!("复制到剪贴板失败：{err}")),

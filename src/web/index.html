@@ -218,10 +218,10 @@
 <div class="app">
   <div class="topbar">
     <div class="tabs">
-      <span class="brand">wtl v0.4.2</span>
-      <div class="tab active" data-tab="active">[1] Active <span id="cnt-active"></span></div>
-      <div class="tab" data-tab="audit">[2] Audit <span id="cnt-audit"></span></div>
-      <div class="tab" data-tab="done">[3] Done <span id="cnt-done"></span></div>
+      <span class="brand">wtl v0.4.3</span>
+      <div class="tab active" data-tab="active">[1] 活跃 / 待发版 <span id="cnt-active"></span></div>
+      <div class="tab" data-tab="audit">[2] 巡检 <span id="cnt-audit"></span></div>
+      <div class="tab" data-tab="done">[3] 已发版 / 归档 <span id="cnt-done"></span></div>
     </div>
     <div class="meta">
       <span id="update-notice"></span>
@@ -262,7 +262,7 @@
       <span class="key-btn" data-key="release"><kbd>v</kbd> 版本</span>
       <span class="key-btn" data-key="summary"><kbd>e</kbd> 摘要</span>
       <span class="key-btn" data-key="notes"><kbd>n</kbd> 备注</span>
-      <span class="key-btn" data-key="ready"><kbd>r</kbd> <span id="key-r-label">ready</span></span>
+      <span class="key-btn" data-key="ready"><kbd>r</kbd> <span id="key-r-label">待发版</span></span>
       <span class="key-btn" data-key="done"><kbd>d</kbd> 归档</span>
       <span class="key-btn" data-key="undo"><kbd>z</kbd> 撤回</span>
       <span class="key-btn" data-key="open-mr"><kbd>o</kbd> MR</span>
@@ -270,6 +270,7 @@
       <span class="key-btn" data-key="delete"><kbd>x</kbd> 删除</span>
       <span class="key-btn" data-key="sync"><kbd>s</kbd> 刷新</span>
       <span class="key-btn" data-key="pull-push"><kbd>p</kbd> 推拉</span>
+      <span class="key-btn" data-key="help"><kbd>?</kbd> 帮助</span>
     </div>
     <span class="toast info" id="toast">正在加载台账...</span>
   </div>
@@ -295,6 +296,32 @@
     <div class="modal-actions">
       <button class="btn" id="del-cancel-btn" type="button">取消 (Esc)</button>
       <button class="btn danger" id="del-confirm-btn" type="button" disabled>确认删除 (Enter)</button>
+    </div>
+  </div>
+</div>
+
+<!-- Onboarding / Help Modal -->
+<div class="modal-backdrop" id="help-modal-bg">
+  <div class="modal" style="width:620px;" id="help-modal">
+    <h3 id="help-modal-title">wtl 快捷键与图例说明</h3>
+    <div class="modal-meta" style="line-height:1.7;">
+      <div style="color:var(--yellow);font-weight:700;margin-bottom:3px;">1. 三个页签</div>
+      <div>• <b>[1] 活跃 / 待发版</b>：开发中或待发版分支（按 <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> 或 <kbd>Tab</kbd> 切换）</div>
+      <div>• <b>[2] 巡检</b>：已合入残留或超 14 天未提交的 worktree</div>
+      <div style="margin-bottom:10px;">• <b>[3] 已发版 / 归档</b>：已合入或已归档的收尾分支（按 <kbd>r</kbd> 可放回活跃）</div>
+
+      <div style="color:var(--yellow);font-weight:700;margin-bottom:3px;">2. 状态与标签图例</div>
+      <div>• <span style="color:var(--muted)">无标签</span>：开发中（默认态，活跃列表隐藏不刷屏）</div>
+      <div>• <span class="badge b-ready">✓ 待发版</span>：开发完成可合入/发版（按 <kbd>r</kbd> 切换）</div>
+      <div>• <span class="badge b-dirty">N 未提交</span>：未提交文件总数（右侧详情看各仓明细）</div>
+      <div style="margin-bottom:10px;">• <span class="badge b-merged">已合入</span> / <span class="badge b-archived">已归档</span>：已收尾分支</div>
+
+      <div style="color:var(--yellow);font-weight:700;margin-bottom:3px;">3. 高频快捷键</div>
+      <div><kbd>j</kbd>/<kbd>k</kbd> 选分支 · <kbd>h</kbd>/<kbd>l</kbd> 切栏 · <kbd>/</kbd> 搜索 · <kbd>r</kbd> 待发版 · <kbd>v</kbd> 版本 · <kbd>n</kbd> 备注 · <kbd>s</kbd> 刷新 · <kbd>?</kbd> 随时看帮助</div>
+    </div>
+    <div id="help-first-run-hint" class="info-banner" style="display:none;">按任意键或 Esc 关闭（下次不再自动弹出，随时按 <kbd>?</kbd> 重看）。</div>
+    <div class="modal-actions">
+      <button class="btn primary" id="help-close-btn" type="button">知道了 (Esc / ?)</button>
     </div>
   </div>
 </div>
@@ -332,6 +359,16 @@ function safeUrl(raw) {
 function shortRepo(repo) {
   const aliases = state.payload?.ledger?.repo_aliases || {};
   return aliases[repo] || repo;
+}
+
+function statusLabel(status) {
+  switch (status) {
+    case 'ready': return '✓ 待发版';
+    case 'active': return '开发中';
+    case 'merged': return '已合入';
+    case 'archived': return '已归档';
+    default: return status || '开发中';
+  }
 }
 
 function resolveAbsPath(wtRel) {
@@ -511,7 +548,7 @@ function render() {
   document.querySelectorAll('.tab').forEach(el => {
     el.classList.toggle('active', el.dataset.tab === state.tab);
   });
-  document.getElementById('key-r-label').textContent = state.tab === 'done' ? '放回活跃' : 'ready';
+  document.getElementById('key-r-label').textContent = state.tab === 'done' ? '放回活跃' : '待发版';
 
   document.getElementById('left-pane').classList.toggle('focused', state.focus === 'left');
   document.getElementById('right-pane').classList.toggle('focused', state.focus === 'right');
@@ -543,7 +580,7 @@ function render() {
     const selCls = idx === state.leftIdx ? ' selected' : '';
     const arrow = idx === state.leftIdx ? '▸ ' : '  ';
     if (state.tab === 'audit') {
-      const dirtyHtml = it.dirty ? `<span class="badge b-danger">dirty:${it.dirty}</span>` : '';
+      const dirtyHtml = it.dirty ? `<span class="badge b-danger">${it.dirty} 未提交</span>` : '';
       html += `
         <div class="item${selCls}" data-left-idx="${idx}">
           <div class="item-top">
@@ -568,13 +605,13 @@ function render() {
       }
       const picked = state.picked.has(it.branch);
       const statusBadge = it.any_ready
-        ? '<span class="badge b-ready">✓ ready</span>'
+        ? '<span class="badge b-ready">✓ 待发版</span>'
         : (it.any_open
-            ? '<span class="badge b-active">active</span>'
+            ? ''
             : (it.status === 'merged'
-                ? '<span class="badge b-merged">merged</span>'
-                : '<span class="badge b-archived">archived</span>'));
-      const dirtyBadge = it.dirty_total ? `<span class="badge b-dirty">dirty:${it.dirty_total}</span>` : '';
+                ? '<span class="badge b-merged">已合入</span>'
+                : '<span class="badge b-archived">已归档</span>'));
+      const dirtyBadge = it.dirty_total ? `<span class="badge b-dirty">${it.dirty_total} 未提交</span>` : '';
       const relBadge = it.release ? `<span class="badge b-rel">${escapeHtml(it.release)}</span>` : '';
       const pickMark = picked ? '<span class="badge b-pick">[✓发版]</span> ' : '';
       const noteLine = it.notes
@@ -652,10 +689,10 @@ function renderDetail(it) {
       <div class="kv">
         <div class="k">机器</div><div class="v">${escapeHtml(it.machine)}</div>
         <div class="k">仓库</div><div class="v">${escapeHtml(shortRepo(it.repo))} (${escapeHtml(it.repo)})</div>
-        <div class="k">状态</div><div class="v">${escapeHtml(it.status)}${it.release ? ` · ${escapeHtml(it.release)}` : ''}</div>
+        <div class="k">状态</div><div class="v">${escapeHtml(statusLabel(it.status))}${it.release ? ` · ${escapeHtml(it.release)}` : ''}</div>
         <div class="k">相对路径</div><div class="v">${escapeHtml(it.worktree || '-')}</div>
         <div class="k">绝对路径</div><div class="v">${escapeHtml(absPath || '-')}</div>
-        <div class="k">脏文件</div><div class="v">${it.dirty ? `<span class="badge b-danger">dirty:${it.dirty}</span>` : '<span class="badge b-ready">clean</span>'}</div>
+        <div class="k">脏文件</div><div class="v">${it.dirty ? `<span class="badge b-danger">${it.dirty} 未提交</span>` : '<span class="badge b-ready">干净</span>'}</div>
         ${it.last_commit_at ? `<div class="k">最后提交</div><div class="v">${escapeHtml(it.last_commit_at)}</div>` : ''}
       </div>
       <div class="card-actions" style="border-top:none;padding-top:0;margin-bottom:12px;">
@@ -679,8 +716,8 @@ function renderDetail(it) {
       ? ms.map(info => {
           const mainBadge = info.is_main_wt ? ' <span class="badge b-main">主仓</span>' : '';
           const dirtyPart = info.dirty
-            ? `, <span style="color:var(--yellow)">dirty:${info.dirty}</span>`
-            : ', <span style="color:var(--green)">clean</span>';
+            ? `, <span style="color:var(--yellow)">${info.dirty} 未提交</span>`
+            : ', <span style="color:var(--green)">干净</span>';
           return `<div class="wt-path"><b>${escapeHtml(info.machine)}</b>: ${escapeHtml(info.worktree)} (${escapeHtml(info.head || '-')}${dirtyPart})${mainBadge}</div>`;
         }).join('')
       : '<div class="wt-path">当前无本地 worktree</div>';
@@ -699,7 +736,7 @@ function renderDetail(it) {
       <div class="repo-card${isCardSelected ? ' selected' : ''}" data-card-idx="${cardIdx}">
         <div class="repo-row">
           <span class="repo-name">${isCardSelected ? '▸ ' : ''}${escapeHtml(c.short_repo)} <span style="color:var(--muted);font-weight:400">(${escapeHtml(c.repo)})</span></span>
-          <span class="badge ${statusCls}">${escapeHtml(c.status)}${c.released_in ? ` · ${escapeHtml(c.released_in)}` : ''}</span>
+          <span class="badge ${statusCls}">${escapeHtml(statusLabel(c.status))}${c.released_in ? ` · ${escapeHtml(c.released_in)}` : ''}</span>
         </div>
         ${wtHtml}${mrHtml}${notesHtml}
         <div class="card-actions">
@@ -711,6 +748,16 @@ function renderDetail(it) {
     `;
   }).join('');
 
+  const dirtyParts = it.repos
+    .map(c => {
+      const sum = (Array.isArray(c.machines) ? c.machines : []).reduce((acc, m) => acc + (m.dirty || 0), 0);
+      return sum > 0 ? `${c.short_repo} ${sum}` : '';
+    })
+    .filter(Boolean);
+  const dirtyDetailHtml = it.dirty_total > 0
+    ? `<span style="color:var(--yellow);font-weight:700">共 ${it.dirty_total} 个未提交文件${dirtyParts.length ? `（${escapeHtml(dirtyParts.join('、'))}）` : ''}</span>`
+    : '<span style="color:var(--green)">工作区干净</span>';
+
   detailEl.innerHTML = `
     <div class="kv">
       <div class="k">备注</div><div class="v">${it.notes ? `<span style="color:#73daca;font-weight:700">${escapeHtml(it.notes)}</span>` : '<span style="color:var(--muted)">未填（按 n 添加）</span>'}</div>
@@ -718,6 +765,7 @@ function renderDetail(it) {
       <div class="k">涉及仓</div><div class="v">${escapeHtml(it.repos_short.join(', '))}</div>
       <div class="k">所在机器</div><div class="v">${escapeHtml(it.machines.join(', ') || '-')}</div>
       <div class="k">目标版本</div><div class="v">${it.release ? escapeHtml(it.release) : '<span style="color:var(--muted)">未定（按 v 设置）</span>'}</div>
+      <div class="k">未提交</div><div class="v">${dirtyDetailHtml}</div>
     </div>
     <div class="sec-title">
       <span>涉及仓与 Worktree (${it.repos.length})</span>
@@ -933,10 +981,27 @@ function openEditModal(kind) {
   }
 }
 
+function openHelpModal(firstRun = false) {
+  state.modal = { kind: 'help', firstRun };
+  document.getElementById('help-modal-title').textContent = firstRun
+    ? '欢迎使用 wtl · 快速上手指南'
+    : 'wtl 快捷键与图例说明';
+  document.getElementById('help-first-run-hint').style.display = firstRun ? 'block' : 'none';
+  document.getElementById('help-modal-bg').classList.add('open');
+}
+
 function closeModals() {
+  if (state.modal && state.modal.kind === 'help') {
+    try {
+      localStorage.setItem('wtl_onboarding_seen', '1');
+    } catch (_) {
+      // Ignore storage failures in restricted contexts.
+    }
+  }
   state.modal = null;
   document.getElementById('edit-modal-bg').classList.remove('open');
   document.getElementById('del-modal-bg').classList.remove('open');
+  document.getElementById('help-modal-bg').classList.remove('open');
 }
 
 async function submitEditModal(doneStatus = null) {
@@ -1080,7 +1145,7 @@ function openDeleteModalForTarget(target) {
       <div class="k">分支</div><div class="v">${escapeHtml(target.branch)}</div>
       <div class="k">机器</div><div class="v">${escapeHtml(target.machine)}</div>
       <div class="k">绝对路径</div><div class="v">${escapeHtml(absPath)}</div>
-      <div class="k">脏文件数</div><div class="v">${target.dirty > 0 ? `<span class="badge b-danger">${target.dirty} 个未提交变更</span>` : '<span class="badge b-ready">0 (clean)</span>'}</div>
+      <div class="k">脏文件数</div><div class="v">${target.dirty > 0 ? `<span class="badge b-danger">${target.dirty} 个未提交改动</span>` : '<span class="badge b-ready">无未提交改动</span>'}</div>
     </div>
   `;
 
@@ -1177,6 +1242,13 @@ async function loadInitialState() {
     state.payload = await apiGet('/api/state');
     setToast('已连接本地台账，支持 lazygit 快捷键或鼠标直接操作', 'success');
     render();
+    try {
+      if (localStorage.getItem('wtl_onboarding_seen') !== '1') {
+        openHelpModal(true);
+      }
+    } catch (_) {
+      // Ignore storage access errors.
+    }
     if (!state.payload.update_notice || state.payload.update_notice.kind === 'none') {
       setTimeout(refreshUpdateNoticeOnly, 4000);
       setTimeout(refreshUpdateNoticeOnly, 12000);
@@ -1265,6 +1337,12 @@ document.querySelector('.keys').addEventListener('click', e => {
   else if (k === 'delete') triggerDelete();
   else if (k === 'sync') runSync();
   else if (k === 'pull-push') runPullPush();
+  else if (k === 'help') openHelpModal(false);
+});
+
+document.getElementById('help-close-btn').addEventListener('click', closeModals);
+document.getElementById('help-modal-bg').addEventListener('click', e => {
+  if (e.target === e.currentTarget) closeModals();
 });
 
 document.getElementById('edit-modal-actions').addEventListener('click', e => {
@@ -1289,6 +1367,13 @@ document.addEventListener('keydown', e => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
 
   if (state.modal) {
+    if (state.modal.kind === 'help') {
+      if (e.key === 'Escape' || e.key === 'Enter' || e.key.length === 1) {
+        e.preventDefault();
+        closeModals();
+      }
+      return;
+    }
     if (e.key === 'Escape') {
       e.preventDefault();
       closeModals();
@@ -1342,6 +1427,7 @@ document.addEventListener('keydown', e => {
   else if (e.key === 'x') { e.preventDefault(); triggerDelete(); }
   else if (e.key === 's' || e.key === 'R' || e.key === 'F5') { e.preventDefault(); runSync(); }
   else if (e.key === 'p') { e.preventDefault(); runPullPush(); }
+  else if (e.key === '?') { e.preventDefault(); openHelpModal(false); }
 });
 
 loadInitialState();

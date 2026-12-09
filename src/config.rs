@@ -10,6 +10,10 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Persistent user configuration stored at `~/.config/wt-ledger/config.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
@@ -19,6 +23,8 @@ pub struct AppConfig {
     pub machine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub onboarding_seen: bool,
 }
 
 /// Default config path:
@@ -266,5 +272,27 @@ mod tests {
         if env::var("WT_LEDGER_DIR").is_err() {
             assert_eq!(resolved, dir.path());
         }
+    }
+
+    #[test]
+    fn app_config_onboarding_seen_is_backwards_compatible() {
+        // Legacy config JSON without `onboarding_seen` defaults to `false`.
+        let legacy: AppConfig =
+            serde_json::from_str(r#"{"machine":"host-a"}"#).expect("legacy config should parse");
+        assert!(!legacy.onboarding_seen);
+
+        // When `onboarding_seen` is false, serialization omits it.
+        let json_default = serde_json::to_string(&legacy).unwrap();
+        assert!(!json_default.contains("onboarding_seen"));
+
+        // When `onboarding_seen` is true, it serializes and round-trips cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        let mut cfg = legacy;
+        cfg.onboarding_seen = true;
+        save_config(Some(&cfg_path), &cfg).unwrap();
+        let reloaded = load_config(Some(&cfg_path)).unwrap();
+        assert!(reloaded.onboarding_seen);
+        assert_eq!(reloaded.machine.as_deref(), Some("host-a"));
     }
 }

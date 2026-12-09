@@ -890,7 +890,10 @@ fn test_cli_help_includes_ui_subcommand_and_version() {
     let ver = run_cli(&["--version"], tmp.path());
     assert!(ver.status.success());
     let ver_out = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_out.contains("0.4.2"), "unexpected version: {ver_out}");
+    assert!(
+        ver_out.contains(env!("CARGO_PKG_VERSION")),
+        "unexpected version: {ver_out}"
+    );
 }
 
 fn http_request(

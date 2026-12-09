@@ -507,19 +507,25 @@ fn render_branch_item(
             BG_BADGE_RELEASE,
         ));
     }
-    if !badges.is_empty() {
-        badges.push(Span::styled(" ", Style::default().bg(bg)));
+    if row.status != Status::Active {
+        if !badges.is_empty() {
+            badges.push(Span::styled(" ", Style::default().bg(bg)));
+        }
+        badges.push(status_pill(row.status, None));
     }
-    badges.push(status_pill(row.status, None));
     if row.dirty_total > 0 {
-        badges.push(Span::styled(" ", Style::default().bg(bg)));
+        if !badges.is_empty() {
+            badges.push(Span::styled(" ", Style::default().bg(bg)));
+        }
         badges.push(pill_span(
-            format!(" dirty:{} ", row.dirty_total),
+            format!(" {} 未提交 ", row.dirty_total),
             COLOR_YELLOW,
             BG_BADGE_DIRTY,
         ));
     }
-    badges.push(Span::styled(" ", Style::default().bg(bg)));
+    if !badges.is_empty() {
+        badges.push(Span::styled(" ", Style::default().bg(bg)));
+    }
     let badges_w = spans_width(&badges);
 
     // Line 1 prefix + optional pick pill + branch name
@@ -731,7 +737,7 @@ fn render_branch_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(6), // KV block (5 lines + 1 gap)
+            Constraint::Length(7), // KV block (6 lines + 1 gap)
             Constraint::Length(2), // Yellow section title + divider
             Constraint::Min(1),    // Repo cards
         ])
@@ -772,6 +778,37 @@ fn render_branch_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )
     };
+    let dirty_breakdown: Vec<String> = branch_row
+        .repos
+        .iter()
+        .filter_map(|card| {
+            let sum: usize = card.machines.iter().map(|m| m.dirty).sum();
+            (sum > 0).then(|| format!("{} {sum}", card.short_repo))
+        })
+        .collect();
+    let dirty_span = if branch_row.dirty_total == 0 {
+        Span::styled(
+            truncate_to_width("工作区干净", val_w),
+            Style::default().fg(COLOR_GREEN).bg(BG_PANEL),
+        )
+    } else {
+        let text = if dirty_breakdown.is_empty() {
+            format!("共 {} 个未提交文件", branch_row.dirty_total)
+        } else {
+            format!(
+                "共 {} 个未提交文件（{}）",
+                branch_row.dirty_total,
+                dirty_breakdown.join("、")
+            )
+        };
+        Span::styled(
+            truncate_to_width(&text, val_w),
+            Style::default()
+                .fg(COLOR_YELLOW)
+                .bg(BG_PANEL)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
 
     let kv_lines = vec![
         Line::from(vec![
@@ -802,6 +839,13 @@ fn render_branch_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 Style::default().fg(FG_MUTED).bg(BG_PANEL),
             ),
             release_span,
+        ]),
+        Line::from(vec![
+            Span::styled(
+                pad_label("未提交", 10),
+                Style::default().fg(FG_MUTED).bg(BG_PANEL),
+            ),
+            dirty_span,
         ]),
     ];
     frame.render_widget(
@@ -1021,13 +1065,14 @@ fn render_single_repo_card(
                         .add_modifier(Modifier::BOLD),
                 ),
             ];
-            let suffix_w = head_str.len()
+            let dirty_text = if m.dirty > 0 {
+                format!("{} 未提交", m.dirty)
+            } else {
+                "干净".to_string()
+            };
+            let suffix_w = display_width(head_str)
                 + 4
-                + if m.dirty > 0 {
-                    format!("dirty:{}", m.dirty).len()
-                } else {
-                    5 // "clean"
-                }
+                + display_width(&dirty_text)
                 + if m.is_main_wt { 7 } else { 0 };
             let prefix_w = spans_width(&spans);
             let max_wt_w = w.saturating_sub(prefix_w + suffix_w + 1);
@@ -1041,7 +1086,7 @@ fn render_single_repo_card(
             ));
             if m.dirty > 0 {
                 spans.push(Span::styled(
-                    format!("dirty:{}", m.dirty),
+                    dirty_text,
                     Style::default()
                         .fg(COLOR_YELLOW)
                         .bg(bg)
@@ -1049,7 +1094,7 @@ fn render_single_repo_card(
                 ));
             } else {
                 spans.push(Span::styled(
-                    "clean",
+                    dirty_text,
                     Style::default().fg(COLOR_GREEN).bg(bg),
                 ));
             }
@@ -1208,7 +1253,7 @@ fn render_audit_item(frame: &mut Frame<'_>, row: &AuditRow, rect: Rect, selected
     if row.dirty > 0 {
         badges.push(Span::styled(" ", Style::default().bg(bg)));
         badges.push(pill_span(
-            format!(" dirty:{} ", row.dirty),
+            format!(" {} 未提交 ", row.dirty),
             COLOR_RED,
             BG_BADGE_DANGER,
         ));
@@ -1347,14 +1392,18 @@ fn render_audit_detail(frame: &mut Frame<'_>, app: &App, area: Rect) {
         let abs = resolve_worktree_abs(&app.workspace_root, &row.worktree);
         let val_w = pad_w.saturating_sub(10) as usize;
         let status_text = if row.release.is_empty() {
-            row.status.as_str().to_string()
+            status_label(row.status).to_string()
         } else {
-            format!("{} · {}", row.status.as_str(), row.release)
+            format!("{} · {}", status_label(row.status), row.release)
         };
         let dirty_pill = if row.dirty > 0 {
-            pill_span(format!(" dirty:{} ", row.dirty), COLOR_RED, BG_BADGE_DANGER)
+            pill_span(
+                format!(" {} 未提交 ", row.dirty),
+                COLOR_RED,
+                BG_BADGE_DANGER,
+            )
         } else {
-            pill_span(" clean ", COLOR_GREEN, BG_BADGE_READY)
+            pill_span(" 干净 ", COLOR_GREEN, BG_BADGE_READY)
         };
 
         let mut kv_lines = vec![
@@ -1573,7 +1622,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         let r_label = if app.tab == Tab::Done {
             "放回活跃"
         } else {
-            "ready"
+            "待发版"
         };
         let row2_keys = keycap_spans_fitting(
             &[
@@ -1585,6 +1634,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 ("x", "删除 WT"),
                 ("s", "刷新"),
                 ("p", "推拉"),
+                ("?", "帮助"),
                 ("q", "退出"),
             ],
             w,
@@ -1742,12 +1792,12 @@ fn render_modal(frame: &mut Frame<'_>, modal: &Modal, area: Rect) {
             let border = if *dirty > 0 { COLOR_RED } else { COLOR_YELLOW };
             let warn_line = if *dirty > 0 {
                 Line::from(Span::styled(
-                    format!(" ⚠ 警告：检测到 dirty:{dirty} 个未提交改动，将强制删除且不可恢复！"),
+                    format!(" ⚠ 警告：检测到 {dirty} 个未提交改动，将强制删除且不可恢复！"),
                     Style::default().fg(COLOR_RED).add_modifier(Modifier::BOLD),
                 ))
             } else {
                 Line::from(Span::styled(
-                    " 工作区干净 (dirty:0)，将执行 git worktree remove。",
+                    " 工作区干净（无未提交改动），将执行 git worktree remove。",
                     Style::default().fg(COLOR_GREEN),
                 ))
             };
@@ -1807,6 +1857,113 @@ fn render_modal(frame: &mut Frame<'_>, modal: &Modal, area: Rect) {
                 popup,
             );
         }
+        Modal::Help { first_run } => {
+            let popup = centered_rect(86, 21, area);
+            frame.render_widget(Clear, popup);
+            let title = if *first_run {
+                " 欢迎使用 wtl · 快速上手指南 "
+            } else {
+                " wtl 快捷键与图例说明 "
+            };
+            let close_hint = if *first_run {
+                " 按任意键或 Esc 关闭（下次不再自动弹出，随时按 ? 重看）"
+            } else {
+                " 按任意键或 Esc 关闭"
+            };
+            let lines = vec![
+                Line::from(Span::styled(
+                    " 1. 三个页签",
+                    Style::default()
+                        .fg(COLOR_YELLOW)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(vec![
+                    Span::styled("    [1] 活跃 / 待发版  ", Style::default().fg(COLOR_CYAN)),
+                    Span::styled(
+                        "开发中或待发版分支（1/2/3 或 Tab 切换）",
+                        Style::default().fg(FG_PRIMARY),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("    [2] 巡检           ", Style::default().fg(COLOR_CYAN)),
+                    Span::styled(
+                        "已合入残留或超 14 天未提交的 worktree",
+                        Style::default().fg(FG_PRIMARY),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("    [3] 已发版 / 归档  ", Style::default().fg(COLOR_CYAN)),
+                    Span::styled("已合入或已归档的收尾分支", Style::default().fg(FG_PRIMARY)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " 2. 状态与标签图例",
+                    Style::default()
+                        .fg(COLOR_YELLOW)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(vec![
+                    Span::styled("    无标签         ", Style::default().fg(FG_MUTED)),
+                    Span::styled(
+                        "开发中（默认态，活跃列表隐藏不刷屏）",
+                        Style::default().fg(FG_PRIMARY),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("    ✓ 待发版       ", Style::default().fg(COLOR_GREEN)),
+                    Span::styled(
+                        "开发完成可合入/发版（按 r 切换）",
+                        Style::default().fg(FG_PRIMARY),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("    N 未提交       ", Style::default().fg(COLOR_YELLOW)),
+                    Span::styled(
+                        "未提交文件总数（右侧详情看各仓明细）",
+                        Style::default().fg(FG_PRIMARY),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("    已合入/已归档  ", Style::default().fg(COLOR_PURPLE)),
+                    Span::styled(
+                        "已收尾分支（可在 [3] 按 r 放回活跃）",
+                        Style::default().fg(FG_PRIMARY),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " 3. 高频快捷键",
+                    Style::default()
+                        .fg(COLOR_YELLOW)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "    j/k 选分支 · h/l 切栏 · / 搜索 · r 待发版",
+                    Style::default().fg(FG_PRIMARY),
+                )),
+                Line::from(Span::styled(
+                    "    v 版本 · n 备注 · s 刷新 · ? 随时看帮助",
+                    Style::default().fg(FG_PRIMARY),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(close_hint, Style::default().fg(COLOR_CYAN))),
+            ];
+            let block = Block::default()
+                .title(Span::styled(
+                    title,
+                    Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_FOCUS))
+                .style(Style::default().bg(BG_PANEL));
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .block(block),
+                popup,
+            );
+        }
     }
 }
 
@@ -1825,12 +1982,21 @@ fn pill_span(text: impl Into<String>, fg: Color, bg: Color) -> Span<'static> {
     )
 }
 
+fn status_label(status: Status) -> &'static str {
+    match status {
+        Status::Ready => "✓ 待发版",
+        Status::Active => "开发中",
+        Status::Merged => "已合入",
+        Status::Archived => "已归档",
+    }
+}
+
 fn status_pill(status: Status, released_in: Option<&str>) -> Span<'static> {
     let (base, fg, bg) = match status {
-        Status::Ready => ("✓ ready", COLOR_GREEN, BG_BADGE_READY),
-        Status::Active => ("active", COLOR_CYAN, BG_BADGE_ACTIVE),
-        Status::Merged => ("merged", COLOR_PURPLE, BG_BADGE_MERGED),
-        Status::Archived => ("archived", FG_MUTED, BG_BADGE_ARCHIVED),
+        Status::Ready => ("✓ 待发版", COLOR_GREEN, BG_BADGE_READY),
+        Status::Active => ("开发中", COLOR_CYAN, BG_BADGE_ACTIVE),
+        Status::Merged => ("已合入", COLOR_PURPLE, BG_BADGE_MERGED),
+        Status::Archived => ("已归档", FG_MUTED, BG_BADGE_ARCHIVED),
     };
     let label = match released_in {
         Some(ver) if !ver.is_empty() => format!(" {base} · {ver} "),
@@ -2086,10 +2252,11 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
 
         let active_text = buffer_to_text(&mut terminal, &mut app);
-        assert!(active_text.contains("ready"));
+        assert!(active_text.contains("待发版"));
         assert!(active_text.contains("撤回"));
         assert!(active_text.contains("刷新"));
         assert!(active_text.contains("备注"));
+        assert!(active_text.contains("帮助"));
 
         app.switch_tab(Tab::Done);
         let done_text = buffer_to_text(&mut terminal, &mut app);
@@ -2097,6 +2264,7 @@ mod tests {
         assert!(done_text.contains("撤回"));
         assert!(done_text.contains("刷新"));
         assert!(done_text.contains("备注"));
+        assert!(done_text.contains("帮助"));
     }
 
     #[test]
@@ -2181,5 +2349,126 @@ mod tests {
         });
         assert!(matches!(copy_eff, Some(AppEffect::CopyToClipboard { .. })));
         assert_eq!(app.right_selected, 1);
+    }
+
+    #[test]
+    fn active_list_hides_default_status_and_detail_explains_dirty_breakdown() {
+        let mut ledger = Ledger::empty("2026-06-01T12:00:00+00:00");
+        ledger.repo_aliases = BTreeMap::from([
+            ("ios_app".to_string(), "iOS".to_string()),
+            ("flutter_kit".to_string(), "Flutter".to_string()),
+        ]);
+
+        // Branch 1: Active (default state) with dirty files across 2 repos.
+        let mut a1 = Entry::new("ios_app", "feature/wip", "2026-06-01T12:00:00+00:00");
+        a1.status = Status::Active;
+        a1.machines.insert(
+            "m1".to_string(),
+            MachineState {
+                worktree: "ios-wt".to_string(),
+                head: "aaa1111".to_string(),
+                dirty: 12,
+                ..MachineState::default()
+            },
+        );
+        let mut a2 = Entry::new("flutter_kit", "feature/wip", "2026-06-01T12:00:00+00:00");
+        a2.status = Status::Active;
+        a2.machines.insert(
+            "m1".to_string(),
+            MachineState {
+                worktree: "flutter-wt".to_string(),
+                head: "bbb2222".to_string(),
+                dirty: 7,
+                ..MachineState::default()
+            },
+        );
+
+        // Branch 2: Ready branch with clean working tree.
+        let mut r1 = Entry::new("ios_app", "feature/ship", "2026-06-01T12:00:00+00:00");
+        r1.status = Status::Ready;
+        r1.release = "1.9.14".to_string();
+        r1.machines.insert(
+            "m1".to_string(),
+            MachineState {
+                worktree: "ios-ship".to_string(),
+                head: "ccc3333".to_string(),
+                dirty: 0,
+                ..MachineState::default()
+            },
+        );
+
+        // Branch 3: Done (Merged) branch.
+        let mut d1 = Entry::new("ios_app", "fix/done", "2025-01-01T00:00:00+00:00");
+        d1.status = Status::Merged;
+
+        ledger.entries = vec![a1, a2, r1, d1];
+        let mut app = App::new(ledger, None, PathBuf::from("/tmp/ws"), "m1".to_string());
+        let backend = TestBackend::new(140, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Select `feature/wip` (unscheduled Active branch).
+        let wip_idx = app
+            .active_rows
+            .iter()
+            .position(|r| r.branch == "feature/wip")
+            .unwrap();
+        app.left_selected = wip_idx;
+        let wip_text = buffer_to_text(&mut terminal, &mut app);
+        // Active list row hides default `开发中` / `active`, while repo cards keep `开发中`.
+        let wip_list_line = wip_text
+            .lines()
+            .find(|l| l.contains("feature/wip") && !l.contains("详情:"))
+            .unwrap();
+        assert!(!wip_list_line.contains("开发中"));
+        assert!(!wip_list_line.contains("active"));
+        assert!(wip_list_line.contains("19 未提交"));
+        // Right detail shows dirty breakdown and per-card Chinese status/dirty text.
+        assert!(wip_text.contains("共 19 个未提交文件（Flutter 7、iOS 12）"));
+        assert!(wip_text.contains("12 未提交"));
+        assert!(wip_text.contains("7 未提交"));
+        assert!(wip_text.contains("开发中"));
+
+        // Select `feature/ship` (Ready & clean).
+        let ship_idx = app
+            .active_rows
+            .iter()
+            .position(|r| r.branch == "feature/ship")
+            .unwrap();
+        app.left_selected = ship_idx;
+        let ship_text = buffer_to_text(&mut terminal, &mut app);
+        let ship_list_line = ship_text
+            .lines()
+            .find(|l| l.contains("feature/ship") && !l.contains("详情:"))
+            .unwrap();
+        assert!(ship_list_line.contains("✓ 待发版"));
+        assert!(ship_list_line.contains("1.9.14"));
+        assert!(ship_text.contains("工作区干净"));
+        assert!(ship_text.contains("干净"));
+
+        // Done tab renders `已合入`.
+        app.switch_tab(Tab::Done);
+        let done_text = buffer_to_text(&mut terminal, &mut app);
+        assert!(done_text.contains("已合入"));
+    }
+
+    #[test]
+    fn help_and_onboarding_modals_render_chinese_guide() {
+        let mut app = demo_app();
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        app.open_help();
+        let help_text = buffer_to_text(&mut terminal, &mut app);
+        assert!(help_text.contains("wtl 快捷键与图例说明"));
+        assert!(help_text.contains("[1] 活跃 / 待发版"));
+        assert!(help_text.contains("✓ 待发版"));
+        assert!(help_text.contains("N 未提交"));
+        assert!(help_text.contains("按任意键或 Esc 关闭"));
+        assert!(!help_text.contains("下次不再自动弹出"));
+
+        app.open_onboarding();
+        let onboarding_text = buffer_to_text(&mut terminal, &mut app);
+        assert!(onboarding_text.contains("欢迎使用 wtl · 快速上手指南"));
+        assert!(onboarding_text.contains("下次不再自动弹出，随时按 ? 重看"));
     }
 }

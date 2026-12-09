@@ -130,6 +130,7 @@ fn cmd_init(
         ledger_dir: Some(abs_ledger_dir.clone()),
         machine: Some(machine.clone()),
         workspace_root: abs_root,
+        onboarding_seen: existing_cfg.onboarding_seen,
     };
     let cfg_path = save_config(config_override, &new_cfg)?;
     println!(

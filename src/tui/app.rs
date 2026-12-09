@@ -103,12 +103,16 @@ pub enum Modal {
         is_main_wt: bool,
         input: String,
     },
+    Help {
+        first_run: bool,
+    },
 }
 
 /// Side-effect commands returned by `App` for the terminal runner to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEffect {
     Quit,
+    MarkOnboardingSeen,
     CopyToClipboard {
         text: String,
         success_msg: String,
@@ -250,6 +254,14 @@ impl App {
             level,
             message: message.into(),
         });
+    }
+
+    pub fn open_onboarding(&mut self) {
+        self.modal = Some(Modal::Help { first_run: true });
+    }
+
+    pub fn open_help(&mut self) {
+        self.modal = Some(Modal::Help { first_run: false });
     }
 
     /// Recompute Active, Done, and Audit views from `self.ledger` and `self.search_query`.
@@ -477,6 +489,21 @@ impl App {
     }
 
     fn handle_modal_key(&mut self, key: KeyEvent) -> Option<AppEffect> {
+        if let Some(Modal::Help { first_run }) = self.modal {
+            let should_close = matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+                || matches!(
+                    key.code,
+                    KeyCode::Char(_)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT)
+                );
+            if should_close {
+                self.modal = None;
+                return first_run.then_some(AppEffect::MarkOnboardingSeen);
+            }
+            return None;
+        }
+
         match key.code {
             KeyCode::Esc => {
                 self.modal = None;
@@ -515,12 +542,14 @@ impl App {
             | Modal::EditSummary { input, .. }
             | Modal::EditNotes { input, .. }
             | Modal::ConfirmDeleteWorktree { input, .. } => Some(input),
+            Modal::Help { .. } => None,
         }
     }
 
     fn confirm_modal(&mut self) -> Option<AppEffect> {
         let modal = self.modal.take()?;
         match modal {
+            Modal::Help { first_run } => first_run.then_some(AppEffect::MarkOnboardingSeen),
             Modal::EditRelease { branch, input } => {
                 self.apply_branch_release(&branch, input.trim());
                 None
@@ -661,6 +690,10 @@ impl App {
             KeyCode::Char('y') => self.action_copy_worktree_path(),
             KeyCode::Char('s') | KeyCode::Char('R') | KeyCode::F(5) => Some(AppEffect::RunSync),
             KeyCode::Char('p') => Some(AppEffect::RunPullPush),
+            KeyCode::Char('?') => {
+                self.open_help();
+                None
+            }
             KeyCode::Char('x') => {
                 self.try_open_delete_modal();
                 None
@@ -1905,5 +1938,43 @@ mod tests {
             .iter()
             .filter(|e| e.branch == "feature/login")
             .all(|e| e.notes.is_empty()));
+    }
+
+    #[test]
+    fn help_and_onboarding_modals_open_and_close_with_expected_effects() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = App::new(
+            sample_ledger(tmp.path()),
+            None,
+            tmp.path().to_path_buf(),
+            "host-a".to_string(),
+        );
+
+        // 1. Pressing `?` opens `Modal::Help { first_run: false }`; closing returns None.
+        assert_eq!(app.handle_key(key(KeyCode::Char('?'))), None);
+        assert_eq!(app.modal, Some(Modal::Help { first_run: false }));
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+        assert!(app.modal.is_none());
+
+        app.handle_key(key(KeyCode::Char('?')));
+        assert_eq!(app.modal, Some(Modal::Help { first_run: false }));
+        assert_eq!(app.handle_key(key(KeyCode::Char('q'))), None);
+        assert!(app.modal.is_none());
+
+        // 2. `open_onboarding()` sets `first_run: true`; Esc / Enter / q / ? / Space / char return MarkOnboardingSeen.
+        for close_key in [
+            key(KeyCode::Esc),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('q')),
+            key(KeyCode::Char('?')),
+            key(KeyCode::Char(' ')),
+            key(KeyCode::Char('a')),
+        ] {
+            app.open_onboarding();
+            assert_eq!(app.modal, Some(Modal::Help { first_run: true }));
+            let eff = app.handle_key(close_key);
+            assert_eq!(eff, Some(AppEffect::MarkOnboardingSeen));
+            assert!(app.modal.is_none());
+        }
     }
 }
